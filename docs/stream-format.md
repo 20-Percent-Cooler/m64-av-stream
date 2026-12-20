@@ -167,6 +167,54 @@ vertical sync; 17-256 in the other field), but the vertical blanking flag is cle
 as in 240p. So 12 lines at each end of a field carry picture samples with the vertical blanking flag set. The
 flag-coloured screenshot below shows them: picture between the teal porches at the top and bottom.
 
+#### 480i line by line
+
+Measured on both fields of a converting-mode grab of the 640x480 test picture (`tools/linemap.py`). Lines are
+counted from a vertical sync that starts at the start of a line; a frame is 525 lines and then repeats. Sample
+numbers count from the start of horizontal sync. "Normal line" = 58 samples of horizontal sync with composite
+sync, then the 34-sample burst gate 4 samples later.
+
+| lines | what they carry |
+|---|---|
+| 0-2 | vertical sync. Composite sync stays on for the whole line except two 58-sample serrations: samples 328-385 and 715-772 (the last 58 samples of each half line). Horizontal sync flag on samples 0-57 as always |
+| 3-5 | equalising: composite sync only on samples 0-28 and 386-414 (29 samples each); the horizontal sync flag still lasts 58 samples. No burst gate |
+| 6-7 | normal sync, no burst gate |
+| 8-29 | normal lines, vertical blanking flag set |
+| 30-245 | normal lines, vertical blanking flag clear: 216 picture lines |
+| 246-258 | normal lines, vertical blanking flag set |
+| 259 | normal sync, no burst gate, plus the first equalising pulse at samples 386-414 |
+| 260-261 | equalising, as lines 3-5 |
+| 262 | first half equalising; **vertical sync starts at sample 386**, with its serration on samples 715-772 |
+| 263-264 | vertical sync, as lines 0-2 |
+| 265 | vertical sync until sample 386 (serration on 328-385), then an equalising pulse on 386-414 |
+| 266-267 | equalising |
+| 268 | equalising pulse at the line start only |
+| 269 | normal sync, no burst gate |
+| 270-291 | normal lines, vertical blanking flag set |
+| 292-507 | normal lines, vertical blanking flag clear: 216 picture lines |
+| 508-520 | normal lines, vertical blanking flag set |
+| 521 | normal sync, no burst gate |
+| 522-524 | equalising |
+
+So each vertical sync is 6 half lines long, with 6 equalising half lines before it and 6 after; one field's
+vertical sync starts at a line start and the other's half a line later, which puts the second field's picture
+lines 262.5 lines after the first's. The field flag (bit 0) changes at the start of vertical sync and is set
+during the field whose vertical sync starts at a line start. In 240p the same structure has no equalising pulses
+and one serration per line (the last 58 samples).
+
+Limits: one console, one program, NTSC, firmware 1.27.4. The grab was in converting mode, where each flags byte is
+seen as one of about a dozen levels, not bit by bit; the flag names above come from matching those levels to
+exact pass-through grabs of the same picture, not from an exact grab of every line.
+
+### Which picture columns the console shows
+
+With a ruler pattern (each column carrying its own number) in a 640-wide framebuffer at the usual 640-sample
+window: framebuffer column p arrives at sample p + 112, and the stream carries picture only for columns
+**10-634**; the first 10 and last 5 columns are black, although the horizontal blanking flag is clear for all
+640. A real Nintendo 64 running the same program, read through an HDMI mod's 640-wide output, showed columns up
+to **635** (last 4 black); its left edge could not be read there (the mod's window starts at column 7). So
+neither console shows all 640 columns, and the two differ by a column on the right.
+
 ## Screenshots
 
 Made with `tools/avview4.py` from half-second grabs of a colour test pattern (bars, a diagonal ramp, noise patches;

@@ -25,7 +25,8 @@ capture card. Nothing comes from ModRetro documentation or source; where we are 
   is. 773 samples a line.
 - **240p.** 263 lines x 773 samples = **203,299 picture samples per N64 frame**, 640 of each line visible.
 - **480i.** Fields of 263 and 262 lines in turn (262.5 x 773 = 202,912.5 samples a field), with half-line
-  equalising pulses in the flags and a field flag.
+  equalising pulses in the flags and a field flag. Every line of a 480i frame is listed in
+  [docs/stream-format.md](docs/stream-format.md) ("480i line by line"), with the picture columns the console shows.
 - **Sound sample.** One 16-bit stereo sample per entry, spread over four bytes; about 47,962 a second with the test
   program we ran.
 - **Use of the link.** About 203,500 of the 1,036,800 entry slots of an HDMI frame carry something (19.6 %).
