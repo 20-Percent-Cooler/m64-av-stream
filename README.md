@@ -57,6 +57,7 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
 | `tools/mklut.py` | builds the colour table `avview4.py` needs (once, about a minute) |
 | `tools/hdrbytes.py`, `tools/hdrlog.py`, `tools/syncmap.py`, `tools/gainprobe.py` | smaller probes used along the way |
+| `tools/linemap.py`, `tools/lines.py`, `tools/cols.py` | from a converting-mode grab: the flag levels of every line (grouped), which lines carry the blanking flag, burst gate and picture, and which samples of a line carry picture |
 | `tools/fit/` | how the card-side facts were found: `modeprobe.py` (what each card mode delivers), `fitconv.py` (the card's colour conversion), `checklut.py` (scores the colour table), `soundbytes.py` (the sound entry's bytes) |
 | `data/card-registers-F000-FFFF.hex` | the card's whole register page in the working setup |
 | `data/convint.txt` | the card's colour conversion as integers (used by `mklut.py`) |
@@ -67,6 +68,8 @@ All writes to the card go to the chip's memory, never its flash: unplugging the 
 
 - PAL consoles and PAL modes. We saw no flag that could mean PAL, but we had no PAL signal.
 - What the frame header's bytes mean. They were identical in 240p and 480i.
+- Why the two blanking flags mark a fixed 640 x 216 window (lines 30-245). They do not follow the program's video
+  registers (tested); 640 x 3 = 1920 and 216 x 5 = 1080 suggest the console's own 1080p window (not tested).
 - Whether a real AV adapter does more than carry the name (for example, answer the console over DDC). With a
   capture card the name alone is enough.
 - The card's colour conversion is fitted, not read from the chip: 98.8 % of measured samples follow the formula

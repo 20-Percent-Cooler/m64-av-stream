@@ -50,6 +50,15 @@ bursts on several HDMI rows.
 - **Bursts.** Entries come in unbroken runs of **127 or 128** slots (in one frame: 752 runs of 127, 751 of 128),
   with empty slots between runs. About 1,535 runs per HDMI frame. From the start of one run to the start of the
   next is 623 to 652 slots through most of the frame (median 643), so roughly one slot in five is used.
+- **What is in a run.** A run is **128 picture entries, or 126 picture entries and one sound entry** (127 slots).
+  In one frame, below the top rows: 737 runs of 128 with no sound entry, 740 runs of 127 with one, and 18
+  exceptions (9 runs of 127 with none, 9 runs of 128 with one). The run that carries the header was 134 slots:
+  the six header entries and 128 picture entries.
+- **When a run is sent.** Counting blanking too (1,100 slot-times a row), the time from one run's start to the
+  next clusters at 768-769 and at 781-782 slot-times. A picture sample arrives every 6.105 slot-times, so those
+  are the times 126 and 128 samples take: a run goes out when its samples have arrived. A run that would start
+  during HDMI horizontal blanking starts early in the next row instead: the first tenth of a row holds 324 of
+  1,496 run starts, each other tenth about 130.
 - **Rows are no boundary.** A run that reaches the end of an HDMI row continues at the start of the next row
   (181 of 1,535 runs in one frame).
 - **Sound entries sit inside the runs.** A sound entry takes one slot of a run, at any position in it (offsets 0 to
@@ -65,7 +74,8 @@ bursts on several HDMI rows.
 - **Per HDMI frame:** about 202,690 picture entries, 799 or 800 sound entries, 6 header entries: 19.6 % of the
   slots. The picture count varies by a few hundred from frame to frame, because the N64 runs at its own rate.
 
-Why 127 or 128 we do not know (it looks like a buffer being emptied in fixed portions).
+Why a sound entry costs two picture entries of its run we do not know. How the data queued during HDMI vertical
+blanking is shared out over the top rows we did not work out either.
 
 Example from a grab in the card's tag mode, which shows four of the six bytes: (A green, A red, B green, tag).
 These picture samples were black, so their data bytes are 00:
@@ -83,8 +93,8 @@ These picture samples were black, so their data bytes are 00:
 | flag bit | meaning | how it shows |
 |---|---|---|
 | 0 | field | never set in 240p; in 480i set for one whole field, clear for the next |
-| 1 | vertical blanking | set on whole lines; clear on lines 30-245 after vertical sync starts, in 240p and in 480i alike, whatever the program draws (see 480i below) |
-| 2 | horizontal blanking | set on the 133 samples of a line outside the 640 visible ones |
+| 1 | vertical blanking | set on whole lines; clear on lines 30-245 after vertical sync starts: a fixed window of the console, not the program's (see "Where the flags come from") |
+| 2 | horizontal blanking | set on the 133 samples of a line outside a fixed 640 (samples 114-753), not the program's window |
 | 3 | vertical sync | three lines |
 | 4 | horizontal sync | 58 samples a line |
 | 5 | burst gate (or clamp) | 34 samples, starting 4 after horizontal sync ends; absent in the 12 lines around vertical sync (240p: lines 259-262 and 0-7) |
@@ -92,6 +102,27 @@ These picture samples were black, so their data bytes are 00:
 | 7 | never seen set | |
 
 This is the Nintendo 64's digital video bus (7-bit RGB plus sync signals) passed on sample by sample.
+
+### Where the flags come from
+
+We changed the N64's video registers from a test program while watching the flags (240p, one console). Lines are
+counted from the start of vertical sync, samples from the start of horizontal sync.
+
+| register changed | picture | sync and burst gate flags | blanking flags |
+|---|---|---|---|
+| none (V_VIDEO 0x023-0x203, V_BURST 0x00E-0x204, V_SYNC 0x20D, H_VIDEO 0x06C-0x2EC, BURST 0x03E52239) | lines 18-257 | horizontal sync 58 samples, burst gate 34 samples from sample 62, on lines 8-258 | vertical clear on lines 30-245; horizontal clear on 640 samples |
+| V_VIDEO = 0x050-0x190 | moves to lines 41-200 (content 23 lines lower) | unchanged | unchanged |
+| V_BURST = 0x040-0x180 | unchanged | burst gate on lines 33-192 | unchanged |
+| V_SYNC = 0x271 (313 lines a field) | unchanged | unchanged | unchanged |
+| V_SYNC = 0x1F3 (250 lines a field) | unchanged | burst gate on lines 8-248 | unchanged |
+| H_VIDEO = 0x0C8-0x280 | the test screen's content, on samples 146-717 before, is cut to 228-621 | unchanged | unchanged: flag value 04 counted 8,815 times a frame before and after |
+| BURST = 0x03E53050 (sync width 0x50, burst width 0x30) | unchanged | horizontal sync 81 samples, burst gate 48 samples from sample 62 (the two overlap for 19) | unchanged in position |
+
+So the sync and burst gate flags are the N64's own signals: they follow the program's registers as on a real
+console. The two blanking flags are not: vertical blanking is clear on lines 30-245 and horizontal blanking on 640
+samples of each line whatever the program sets and however long the field is. That fixed window is 640 x 216
+samples, and 640 x 3 = 1920, 216 x 5 = 1080, so our guess is that the blanking flags mark the area the console's
+own 1080p output shows. We have not tested that guess. Not tried: the console's menu settings, a PAL console.
 
 ### A line: 773 samples
 
@@ -108,9 +139,9 @@ Counted from the start of horizontal sync, in the picture area of a 240p frame (
 
 ### A 240p frame: 263 lines, 203,299 samples
 
-Lines counted from the first vertical sync line. Our test program (a 640x240 film player) draws inside lines
-30-245. The vertical blanking flag does not follow the program's picture, though: it was clear on the same 216 lines
-in 480i, where the program draws on more lines (see below). We tried one program in two video modes.
+Lines counted from the first vertical sync line. The vertical blanking flag is clear on lines 30-245 whatever the
+program does (see "Where the flags come from"); the burst gate lines are those of our test program's V_BURST
+setting, which is the usual NTSC one.
 
 | lines | what | flags along the line |
 |---|---|---|
