@@ -1,0 +1,8 @@
+tools/rawgrab
+tools/convlut.npy
+*.raw
+*.npy
+*.npz
+__pycache__/
+*.wav
+*.png

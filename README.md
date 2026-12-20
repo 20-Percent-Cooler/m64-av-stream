@@ -1,0 +1,81 @@
+# The ModRetro M64's "AV adapter" HDMI stream, decoded
+
+When a ModRetro M64 believes its AV adapter is plugged into the HDMI port, it stops sending a normal picture and
+sends the Nintendo 64's raw digital video and sound instead, packed into the pixels of an ordinary 1080p60 HDMI
+signal. This repository describes that stream as we measured it, and holds the tools to capture and decode it with
+a cheap USB capture card, so that someone else can check our numbers, the 240p timings above all.
+
+Everything here was measured on one console (firmware 1.27.4, beta channel, NTSC) on 2026-12-19/20 with one
+capture card. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
+
+## What we found, in short
+
+- **Trigger.** The console treats a sink as its AV adapter when the EDID's monitor name (descriptor 0xFC) is exactly
+  `MR AV Adapter`. Nothing else in the EDID is checked. A capture card whose EDID name is changed to that gets the raw
+  stream. ([docs/capture-card.md](docs/capture-card.md))
+- **Carrier.** Standard 1920x1080 at 60 Hz (2200x1125 total, 148.5 MHz). The pixel values are data, not a picture.
+- **Entries.** Two neighbouring HDMI pixels form one entry: pixel A holds three data bytes, pixel B a tag byte (in
+  red) and a flags byte (in blue). Tags: picture sample, sound sample, frame header, or nothing.
+- **Picture sample.** 7 bits each of red, green and blue plus seven sync flags: the N64's digital video bus as it
+  is. 773 samples a line.
+- **240p.** 263 lines x 773 samples = **203,299 picture samples per N64 frame**, 640 of each line visible.
+- **480i.** Fields of 263 and 262 lines in turn (262.5 x 773 = 202,912.5 samples a field), with half-line
+  equalising pulses in the flags and a field flag.
+- **Sound sample.** One 16-bit stereo sample per entry, spread over four bytes; about 47,962 a second with the test
+  program we ran.
+- **Use of the link.** About 203,500 of the 1,036,800 entry slots of an HDMI frame carry something (19.6 %).
+
+The full description is in [docs/stream-format.md](docs/stream-format.md). How each finding was reached, and what you would need to repeat the ones beyond timing, is in
+[docs/how-we-measured.md](docs/how-we-measured.md). How to repeat the 240p measurement step
+by step is in [docs/verify-240p.md](docs/verify-240p.md).
+
+## What you need
+
+- A ModRetro M64 (we used firmware 1.27.4) and a cartridge that shows a 240p picture.
+- A USB capture card with a MacroSilicon **MS2130 or MS2131** chip (USB ID 345F:2130 / 345F:2131; ours is an MS2131
+  sold as "USB3.0 Capture"), on a USB 3 port. Its registers are reachable over USB HID, which is what makes this work.
+- macOS for the grabber (`tools/rawgrab.swift`, AVFoundation). The Python tools are not tied to macOS.
+- Python 3.11 with `numpy`, `hidapi` (imported as `hid`) and `Pillow`; `ffplay` (from ffmpeg) for the live viewers.
+
+## The tools
+
+| file | what it does |
+|---|---|
+| `tools/cardctl.py` | the card's registers over HID: read / write, and the HDMI input timing the card measures |
+| `tools/cardname.py` | set the card's EDID monitor name (`MR AV Adapter`), in the chip's memory only |
+| `tools/rawmode.py` | switch the card to pass-through (no scaling, no colour processing) |
+| `tools/rawgrab.swift` | grab the card's uncompressed 4:2:2 format to a file or a pipe (ffmpeg on macOS cannot select it) |
+| `tools/modegrab.py` | grab N frames in a given card mode, then put the card back |
+| `tools/verify240p.py` | **print the timings from grabs**: samples per line, lines per frame, frame length, header, flags, sound rate |
+| `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, full colour, sound |
+| `tools/sounddec.py` | the sound decoder `avview4.py` uses in the card's converting mode: right channel close to exact, left approximate (`--mono` plays the right in both ears) |
+| `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
+| `tools/mklut.py` | builds the colour table `avview4.py` needs (once, about a minute) |
+| `tools/hdrbytes.py`, `tools/hdrlog.py`, `tools/syncmap.py`, `tools/gainprobe.py` | smaller probes used along the way |
+| `tools/fit/` | how the card-side facts were found: `modeprobe.py` (what each card mode delivers), `fitconv.py` (the card's colour conversion), `checklut.py` (scores the colour table), `soundbytes.py` (the sound entry's bytes) |
+| `data/card-registers-F000-FFFF.hex` | the card's whole register page in the working setup |
+| `data/convint.txt` | the card's colour conversion as integers (used by `mklut.py`) |
+
+All writes to the card go to the chip's memory, never its flash: unplugging the card restores it.
+
+## What is not known or not tested
+
+- PAL consoles and PAL modes. We saw no flag that could mean PAL, but we had no PAL signal.
+- What the frame header's bytes mean. They were identical in 240p and 480i.
+- Whether a real AV adapter does more than carry the name (for example, answer the console over DDC). With a
+  capture card the name alone is enough.
+- The card's colour conversion is fitted, not read from the chip: 98.8 % of measured samples follow the formula
+  exactly, the rest are one off in one byte. See [docs/capture-card.md](docs/capture-card.md).
+- The N64's line is usually given as 773.5 samples; we count exactly 773 between sync starts with our test program.
+  Whether that is the program's video settings or the console is open: a reason to have it checked.
+- Other MS2130 / MS2131 cards may ship with other firmware; the register addresses are the chip's, the defaults may differ.
+
+## Licence
+
+GPL-3.0-or-later: see [LICENSE](LICENSE). Our own measurements and code; no ModRetro firmware or source is included.
+
+## Credits
+
+The card's register addresses and its pass-through mode come from
+[steve-m/hsdaoh](https://github.com/steve-m/hsdaoh) and
+[rhgndf/ms2130-video-analyzer](https://github.com/rhgndf/ms2130-video-analyzer).
