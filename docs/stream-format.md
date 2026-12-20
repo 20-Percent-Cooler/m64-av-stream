@@ -83,7 +83,7 @@ These picture samples were black, so their data bytes are 00:
 | flag bit | meaning | how it shows |
 |---|---|---|
 | 0 | field | never set in 240p; in 480i set for one whole field, clear for the next |
-| 1 | vertical blanking | set on whole lines outside the picture |
+| 1 | vertical blanking | set on whole lines; clear on lines 30-245 after vertical sync starts, in 240p and in 480i alike, whatever the program draws (see 480i below) |
 | 2 | horizontal blanking | set on the 133 samples of a line outside the 640 visible ones |
 | 3 | vertical sync | three lines |
 | 4 | horizontal sync | 58 samples a line |
@@ -108,8 +108,9 @@ Counted from the start of horizontal sync, in the picture area of a 240p frame (
 
 ### A 240p frame: 263 lines, 203,299 samples
 
-Lines counted from the first vertical sync line. The picture area follows the video settings of the program that
-is running, so the line numbers of the middle rows are those of our test program (a 640x240 film player).
+Lines counted from the first vertical sync line. Our test program (a 640x240 film player) draws inside lines
+30-245. The vertical blanking flag does not follow the program's picture, though: it was clear on the same 216 lines
+in 480i, where the program draws on more lines (see below). We tried one program in two video modes.
 
 | lines | what | flags along the line |
 |---|---|---|
@@ -129,6 +130,40 @@ A field is 262.5 lines: the gaps between vertical sync starts alternate between 
 (202,912.5 samples a field on average). In the three lines before and after vertical sync, composite sync has
 29-sample equalising pulses at half-line spacing, and the vertical sync lines are serrated at half lines. On one
 field vertical sync starts in the middle of a line. Flag bit 0 tells the fields apart. 240p has none of this.
+
+In its 640x480 mode our test program draws picture on 240 lines of each field (lines 18-257 after the start of
+vertical sync; 17-256 in the other field), but the vertical blanking flag is clear only on lines 30-245 (29-244),
+as in 240p. So 12 lines at each end of a field carry picture samples with the vertical blanking flag set. The
+flag-coloured screenshot below shows them: picture between the teal porches at the top and bottom.
+
+## Screenshots
+
+Made with `tools/avview4.py` from half-second grabs of a colour test pattern (bars, a diagonal ramp, noise patches;
+the 480i one also has a block of one-line black and white stripes). The text in the top left corner is our test
+program's time display; the two traces at the bottom are the sound channels.
+
+| | 240p | 480i |
+|---|---|---|
+| decoded picture | ![240p decoded](img/colors240-decoded.png) | ![480i decoded](img/colors480i-decoded.png) |
+| whole 773-sample line, all 263 lines of a field, coloured by sync flags (`--flags`) | ![240p flags](img/colors240-full-line-flags.png) | ![480i flags](img/colors480i-full-line-flags.png) |
+
+Flag colours: blue = horizontal sync, yellow = burst gate, grey = horizontal blanking, dark teal = vertical
+blanking, lighter teal = both blankings, red = vertical sync, magenta = vertical and horizontal sync together,
+light blue = the half-line pulses of 480i. The viewer works in the card's converting mode, where the flags byte
+arrives only coarsely (see `capture-card.md`), so neighbouring values share a colour: horizontal sync covers 54,
+56 and 4E; "both blankings" covers 06 and, in the vertical sync lines, 0A / 0E. The exact values are in the tables
+above, measured in pass-through.
+
+The 240p pattern sits in a letterbox because the film player was streaming a 640x240 picture in its wide layout.
+
+![raw HDMI detail](img/raw-hdmi-detail-240p.png)
+
+A 160x90-pixel piece of one raw HDMI frame (240p pattern), enlarged 8 times. Each lit pixel is pixel A of an
+entry, in its true colour: runs of picture samples in the bar colours (the dark runs with orange pixels are most
+likely the time display), with single odd-coloured pixels inside them that are sound entries. Black stretches inside
+a run are black picture samples (blanking). Pixel B of each pair shows only its green byte, because the
+card mode used for this grab does not deliver B's red and blue; in a picture entry B's green is 0, so B looks
+black here. On a real display B would show its tag and flags as red and blue.
 
 ## Sound sample (tag 0xC0)
 

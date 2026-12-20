@@ -8,6 +8,11 @@ a cheap USB capture card, so that someone else can check our numbers, the 240p t
 Everything here was measured on one console (firmware 1.27.4, beta channel, NTSC) on 2026-12-19/20 with one
 capture card. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
 
+![The 480i test pattern decoded, with the whole line shown and coloured by sync flags](docs/img/colors480i-full-line-flags.png)
+
+*A 480i colour test pattern decoded from the stream, whole line shown: horizontal sync (blue), burst gate
+(yellow), blanking (grey and teal), vertical sync (red). More in [docs/stream-format.md](docs/stream-format.md#screenshots).*
+
 ## What we found, in short
 
 - **Trigger.** The console treats a sink as its AV adapter when the EDID's monitor name (descriptor 0xFC) is exactly
@@ -47,7 +52,7 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/rawgrab.swift` | grab the card's uncompressed 4:2:2 format to a file or a pipe (ffmpeg on macOS cannot select it) |
 | `tools/modegrab.py` | grab N frames in a given card mode, then put the card back |
 | `tools/verify240p.py` | **print the timings from grabs**: samples per line, lines per frame, frame length, header, flags, sound rate |
-| `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, full colour, sound |
+| `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, full colour, sound; `--full` shows the whole line, `--flags` colours it by sync flags; `--file` / `--png` make a still from a grab |
 | `tools/sounddec.py` | the sound decoder `avview4.py` uses in the card's converting mode: right channel close to exact, left approximate (`--mono` plays the right in both ears) |
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
 | `tools/mklut.py` | builds the colour table `avview4.py` needs (once, about a minute) |

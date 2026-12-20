@@ -42,7 +42,12 @@ on screen. The line and frame lengths should not, but that is one of the things 
        python3 tools/cardname.py "MR AV Adapter"
        python3 tools/cardctl.py timing      # expect 1920x1080 (2200x1125) at 60 Hz
 
-3. Pass-through, and check the registers took:
+   If the timing shows a signal but the grabs below show no tags, the console did not see the name: run
+   `python3 tools/cardname.py` (no argument) to print what the card serves, set the name again and restart the
+   console (see `capture-card.md`).
+
+3. Pass-through, and check the registers took. Do this **after** the console restart, and again after every later
+   restart or replug: the card drops these settings when the HDMI signal comes back.
 
        python3 tools/rawmode.py on
 
@@ -88,6 +93,8 @@ Notes for reading it:
 
 - Single gaps between frame headers vary (203,198 / 203,324 / 203,326) because the header is sent up to 127 samples
   late; the mean over many gaps in a row is the frame length. A gap far from 203,299 marks a frame the capture lost.
+- If the header entries read `[00 00 BA A0] ... [11 04 00 A8]` instead of `80` and `0C`, the card is not in
+  pass-through (its settings were dropped when the signal came back): run `tools/rawmode.py on` and grab again.
 - The two odd line lengths (324, 728) are the cut line at the start of the grab and one lost frame.
 - In the converting mode the flags show as levels: 38 = no flags or blanking only, 39 = vertical + horizontal
   blanking, 42 = burst gate, 47-49 = horizontal sync (49 on vertical sync lines), 46 = composite sync held through

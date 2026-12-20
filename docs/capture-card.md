@@ -28,6 +28,13 @@ actually reads, at 0xF900, which is only reachable while 0xF062 = 0x80 and bit 3
 `tools/cardname.py "MR AV Adapter"` writes the name and the EDID checksum to both. Then restart the console with
 the cable connected. `tools/cardname.py "HDMI TO USB"` (or a replug) puts the old name back.
 
+**Check the name before each console start.** Run `tools/cardname.py` with no argument: it prints both copies. With
+a monitor on the card's HDMI loop-out we found the memory the console reads holding the monitor's own name again
+some minutes after we had set ours (the copy at 0x1C3A still had ours), and the console started in its normal HDMI
+mode with a picture on the monitor. Setting the name again and restarting the console worked. We did not find out
+what makes the card reload it; if it keeps happening, start the console with the loop-out monitor off or unplugged
+(not tried).
+
 With a capture card the name alone is enough: the card answers nothing beyond its EDID, and the console sends the
 stream.
 
@@ -35,7 +42,11 @@ stream.
 
 ## Step 2: pass-through
 
-`tools/rawmode.py on` writes these and prints what each reads back:
+`tools/rawmode.py on` writes these and prints what each reads back. **Run it again every time the HDMI signal
+comes back** (console restart, cable replug): the card then returns to its own scaler and processing settings. Seen
+on our card after a console restart: 0xF6BE/0xF6BF = 0x00, 0xF65C = 0x00, 0xF65E = 0x01, 0xF600 = 0x00. In that
+state the tags still read correctly but the data bytes do not (the frame header's 0x80 and 0x0C read 0xBA and 0x11),
+and a grab in the converting mode does not decode at all.
 
 | register | value | effect |
 |---|---|---|

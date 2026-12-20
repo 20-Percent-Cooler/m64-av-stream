@@ -6,3 +6,4 @@ tools/convlut.npy
 __pycache__/
 *.wav
 *.png
+!docs/img/*.png

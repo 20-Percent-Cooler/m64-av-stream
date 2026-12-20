@@ -18,7 +18,19 @@ ap.add_argument('--file'); ap.add_argument('--png'); ap.add_argument('--snap'); 
 ap.add_argument('--mono',action='store_true',help='play the right channel in both ears (the left is approximate in this card mode and crackles)')
 ap.add_argument('--swap',action='store_true',help='480i: swap which field goes on the upper rows')
 ap.add_argument('--full',action='store_true',help='show the whole 773-sample line (sync and blanking included)')
+ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
 A=ap.parse_args()
+if A.flags: A.full=True
+# --flags colours. In the converting mode the flags byte arrives only as pixel B's level, which separates these groups:
+FLAGCOL={'hblank':(70,70,70),      # level 38 outside the 640 visible samples: flags 04 (horizontal blanking)
+         'vblank':(0,70,70),       # level 38 inside them, on a line whose porches read level 39: flags 02 (vertical blanking)
+                                   # (black samples only: in 480i our test ROM draws picture on 12 such lines at each end of a field)
+         'both':(40,110,110),      # level 39: flags 06 (both blankings); also 0A / 0E in the vertical-sync lines
+         'burst':(230,200,0),      # level 42: flags 24 / 26 (burst gate)
+         'eq':(120,170,255),       # levels 40, 41, 43-45: the half-line pulses of 480i (flags 16 / 17 / 42 / 43)
+         'vsync':(220,0,0),        # level 46: flags 4A (vertical sync)
+         'hsync':(40,80,255),      # levels 47, 48: flags 54 / 56 (horizontal sync); also 4E
+         'vhsync':(255,0,255)}     # level 49: flags 5E (vertical and horizontal sync together)
 HERE=os.path.dirname(os.path.abspath(__file__)); FB=1920*1080*2; LW=773; NL=263; STRIP=48; FS=47962
 X0,X1=(0,LW) if A.full else (106,762)          # visible picture = samples 114..753 after the start of horizontal sync
 W=X1-X0; H=2*NL
@@ -78,6 +90,7 @@ from sounddec import SoundDecoder
 DEC=SoundDecoder(_m)
 
 store=np.zeros((2*NL+1)*LW*3,np.uint8); flat=store.reshape(-1,3); fields=store[:2*NL*LW*3].reshape(2,NL,LW,3); out=np.zeros((H+STRIP,W,3),np.uint8)
+VBL=np.zeros(2*NL+1,bool)                                                  # --flags: which lines are vertical blanking
 # lock state carried from one captured frame to the next
 prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
@@ -126,6 +139,12 @@ while True:
             prev49=v49[j]; rows[j+1]=row; flds[j+1]=fld
         base=(flds.astype(np.int64)*NL+np.minimum(rows,NL))*LW                 # flat index of each line's first sample (row NL = spare row)
         ix=base[ln]+np.minimum(col,LW-1)
+        if A.flags:
+            slot=ix//LW; c=ix%LW; vis=(c>=114)&(c<754); porch=((c>=96)&(c<114))|(c>=754)
+            VBL[slot[porch&(lv==39)]]=True; VBL[slot[porch&(lv==38)]]=False     # a blank line's porches read 06, a picture line's 04
+            rgb[(lv==38)&~vis]=FLAGCOL['hblank']; rgb[(lv==38)&vis&VBL[slot]&(rgb.max(1)<8)]=FLAGCOL['vblank']; rgb[lv==39]=FLAGCOL['both']
+            rgb[lv==42]=FLAGCOL['burst']; rgb[(lv==40)|(lv==41)|((lv>=43)&(lv<=45))]=FLAGCOL['eq']
+            rgb[lv==46]=FLAGCOL['vsync']; rgb[(lv==47)|(lv==48)]=FLAGCOL['hsync']; rgb[lv==49]=FLAGCOL['vhsync']
         flat[ix]=rgb
         prevL=int(lv[-1]); col0=int(col[-1])+1
     # ---- compose: weave the two fields (480i) or show each line twice (240p)
