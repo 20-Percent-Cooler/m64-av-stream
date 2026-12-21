@@ -19,6 +19,8 @@ ap.add_argument('--mono',action='store_true',help='play the right channel in bot
 ap.add_argument('--swap',action='store_true',help='480i: swap which field goes on the upper rows')
 ap.add_argument('--full',action='store_true',help='show the whole 773-sample line (sync and blanking included)')
 ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
+ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded picture (640x240 rgb24: samples 112-751 of field lines 18-257) to PATH, e.g. a FIFO read by a streamer; --mute and no window if PATH is given with --nowin')
+ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 A=ap.parse_args()
 if A.flags: A.full=True
 # --flags colours. In the converting mode the flags byte arrives only as pixel B's level, which separates these groups:
@@ -49,7 +51,8 @@ if live:
     setcard(0x00,0x04); atexit.register(setcard,0x02,0x00); signal.signal(signal.SIGTERM,lambda *a: sys.exit(0))
     grab=subprocess.Popen([HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<24); src=grab.stdout
     ff=['/opt/homebrew/bin/ffplay','-hide_banner','-loglevel','error','-fflags','nobuffer','-flags','low_delay','-probesize','32','-analyzeduration','0']
-    vid=subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
+    pipef=open(A.pipe,'wb',buffering=0) if A.pipe else None
+    vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title','M64 AV stream (sync-locked): picture + sound (R green, L orange)'],stdin=subprocess.PIPE,bufsize=0)
     aud=None if A.mute else subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar',str(FS),'-ch_layout','stereo','-i','-','-ar','48000','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
     # The sound player gets a steady feed at exactly FS samples a second from its own thread (silence when the
@@ -155,6 +158,9 @@ while True:
         xx=np.arange(W); v=ch[(xx*len(ch)//W)]; y=np.clip(c0-(v*(STRIP//4-1))//128,0,STRIP-1); sp_[y,xx]=colr
     n+=1
     if live:
+        if pipef and not inter:
+            try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
+            except BrokenPipeError: break
         try: vid.stdin.write(out.tobytes())
         except BrokenPipeError: break
         now=time.time()
