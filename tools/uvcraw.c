@@ -629,11 +629,28 @@ int main(int argc, char **argv) {
         libusb_fill_bulk_transfer(x[i], H, gEp, buf, maxPay, onXfer, NULL, 1000);
         if ((r = libusb_submit_transfer(x[i]))) { fprintf(stderr, "uvcraw: submit: %s\n", libusb_error_name(r)); return 1; }
     }
-    double t0 = now(), tl = t0; long long b0 = 0, f0 = 0, p0 = 0;
+    double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0;
     while (!gStop) {
         struct timeval tv = {0, 100000};
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
         double t = now();
+        /* recovery: the card resets (a sudo takeover re-enumerates it) and the HDMI source re-connects, which stops
+         * the stream and puts the card's picture processing back: checked once a second */
+        if (t - tw >= 1) {
+            if (gBytes != bw) tData = t;
+            if (card && strcmp(card, "off") && cardRead(0xF6B0) != 0) {
+                nReset++; fprintf(stderr, "uvcraw: the card's settings were reset (sharpening on): setting them again\n");
+                setCard(card);
+            }
+            if (t - tData >= 1.5) {     /* no data: the stream again (probe, commit, settings) */
+                nRestart++; fprintf(stderr, "uvcraw: no data for %.1f s: restarting the stream\n", t - tData);
+                ctrl(1, 0x01, 1, pc, pl); ctrl(0, 0x81, 1, pc, pl); ctrl(1, 0x01, 2, pc, pl);
+                libusb_clear_halt(H, gEp);
+                if (card) setCard(card);
+                tData = t;
+            }
+            tw = t; bw = gBytes;
+        }
         if (t - tl >= 5) {
             fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s, repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
                     t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), gDups, gDrop >> 20, gSkip >> 20, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
@@ -661,6 +678,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "uvcraw: hand back: %s / %s\n", libusb_error_name(a1), libusb_error_name(a0));
     }
     libusb_close(H); libusb_exit(NULL);
+    if (nReset || nRestart) fprintf(stderr, "uvcraw: recovered: card settings put back %lld times, stream restarted %lld times\n", nReset, nRestart);
     fprintf(stderr, "uvcraw: repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB; %lld bytes, %lld frames, %lld transfers (bytes min %lld avg %lld max %lld)\n",
             gDups, gDrop >> 20, gSkip >> 20, gBytes, gFrames, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
     return 0;
