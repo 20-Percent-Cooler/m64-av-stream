@@ -22,6 +22,10 @@
  *   --name TEXT          set the EDID monitor name the card serves (chip memory, as cardname.py): "MR AV Adapter"
  *                        makes a ModRetro M64 send its raw stream (restart the console after). Handing the card back
  *                        to macOS resets the chip, and with it the name: use --keep while working with the M64.
+ *   --serve              with --decode: keep running for one reader after another (a FIFO's reader going away is not the
+ *                        end: the next one gets a whole picture first), keep the card (--keep), and open the card
+ *                        again when it re-connects (taking it from macOS makes it re-connect once, which also makes
+ *                        the HDMI source re-connect). Stops on Ctrl-C / SIGTERM.
  *   --keep               on exit, keep the card from macOS's camera service (default: hand it back)
  *   --rows               with --decode: each piece sends only the picture rows finished since the last one, as records
  *                        "RW" u16 first-row u16 count u16 0 (little-endian) + count x 640 x rgb24 (stream.py --rawrows)
@@ -289,6 +293,7 @@ static void sound(int ya, int cb, int cr, int y1, short *L, short *R) {
 static unsigned char gPub[240][640][3];
 static int gPubReady; static pthread_mutex_t gPubMu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t gPubCv = PTHREAD_COND_INITIALIZER;
 static long long gPicOut, gPicLost, gRowsOut;
+static int gServe;                      /* --serve: keep the card, outlive the readers, re-open a card that re-connects */
 static int gRows;                       /* --rows: only the rows finished since the last record */
 static unsigned char gDirty[240];       /* --rows: rows waiting to go out (pieces merge while the reader is busy) */
 static int wall(int fd, const void *p, size_t n) {
@@ -311,7 +316,13 @@ static void *picWriter(void *a) {
             if (!dl[y]) { y++; continue; }
             int y1 = y; while (y1 < 240 && dl[y1]) y1++;
             unsigned char h[8] = {'R', 'W', (unsigned char)y, (unsigned char)(y >> 8), (unsigned char)(y1 - y), (unsigned char)((y1 - y) >> 8), 0, 0};
-            if (wall(fd, h, 8) || wall(fd, loc[y], (size_t)(y1 - y) * 640 * 3)) { gStop = 1; close(fd); return NULL; }
+            if (wall(fd, h, 8) || wall(fd, loc[y], (size_t)(y1 - y) * 640 * 3)) {
+                close(fd);
+                if (!gServe) { gStop = 1; return NULL; }
+                fd = open(gPipe, O_WRONLY); if (fd < 0) { perror(gPipe); return NULL; }    /* the next reader */
+                pthread_mutex_lock(&gPubMu); memset(gDirty, 1, 240); gPubReady = 1; pthread_mutex_unlock(&gPubMu);   /* it starts from a blank picture */
+                break;
+            }
             gRowsOut += y1 - y; y = y1;
         }
         gPicOut++;
@@ -321,7 +332,12 @@ static void *picWriter(void *a) {
         while (!gPubReady && !gStop) pthread_cond_wait(&gPubCv, &gPubMu);
         if (gStop) { pthread_mutex_unlock(&gPubMu); break; }
         memcpy(loc, gPub, sizeof loc); gPubReady = 0; pthread_mutex_unlock(&gPubMu);
-        for (size_t o = 0; o < sizeof loc;) { ssize_t w = write(fd, (unsigned char *)loc + o, sizeof loc - o); if (w <= 0) { gStop = 1; close(fd); return NULL; } o += w; }
+        if (wall(fd, loc, sizeof loc)) {
+            close(fd);
+            if (!gServe) { gStop = 1; return NULL; }
+            fd = open(gPipe, O_WRONLY); if (fd < 0) { perror(gPipe); return NULL; }
+            continue;
+        }
         gPicOut++;
     }
     close(fd); return NULL;
@@ -339,7 +355,12 @@ static void *audWriter(void *a) {
         unsigned long long w = gAw; pthread_mutex_unlock(&gAMu);
         if (gStop) break;
         size_t o = (size_t)(gAr % ARING), k = (size_t)(w - gAr); if (k > ARING - o) k = ARING - o;
-        if (write(fd, gAud + o, k * 2) != (ssize_t)(k * 2)) break;
+        if (write(fd, gAud + o, k * 2) != (ssize_t)(k * 2)) {
+            close(fd);
+            if (!gServe) return NULL;
+            fd = open(gApipe, O_WRONLY); if (fd < 0) { perror(gApipe); return NULL; }
+            gAr = gAw; continue;     /* the next reader: sound from now on */
+        }
         gAr += k;
     }
     close(fd); return NULL;
@@ -475,8 +496,9 @@ static int pickFormat(const struct libusb_interface_descriptor *d, int *fmt, int
 static int ctrl(int set, int req, int sel, unsigned char *buf, int n) {
     return libusb_control_transfer(H, (set ? 0x21 : 0xA1), req, sel << 8, gVsIf, buf, n, 1000);
 }
+static volatile int gLost, gInFlight;   /* the card went away (re-connected) / transfers submitted */
 static void LIBUSB_CALL onXfer(struct libusb_transfer *t) {
-    if (gStop) return;
+    if (gStop || gLost || t->status == LIBUSB_TRANSFER_CANCELLED) { gInFlight--; return; }
     if (t->status == LIBUSB_TRANSFER_COMPLETED || t->status == LIBUSB_TRANSFER_TIMED_OUT) {
         if (t->actual_length >= 2) {
             gXfers++; if (t->actual_length < gXmin) gXmin = t->actual_length; if (t->actual_length > gXmax) gXmax = t->actual_length;
@@ -488,12 +510,106 @@ static void LIBUSB_CALL onXfer(struct libusb_transfer *t) {
             } else gErrHdr++;
         }
         if (gLimit >= 0 && gBytes >= gLimit) gStop = 1;
-    } else if (t->status != LIBUSB_TRANSFER_CANCELLED) {
-        fprintf(stderr, "uvcraw: transfer status %d\n", t->status);
-        if (t->status == LIBUSB_TRANSFER_NO_DEVICE) gStop = 1;
+    } else {
+        fprintf(stderr, "uvcraw: transfer status %d%s\n", t->status, t->status == LIBUSB_TRANSFER_NO_DEVICE || t->status == LIBUSB_TRANSFER_ERROR ? ": the card is gone" : "");
+        if (t->status == LIBUSB_TRANSFER_NO_DEVICE || t->status == LIBUSB_TRANSFER_ERROR) { gLost = 1; gInFlight--; return; }
     }
-    if (!gStop) libusb_submit_transfer(t);
+    if (gStop || libusb_submit_transfer(t)) { gInFlight--; if (!gStop) gLost = 1; }
 }
+
+/* ---------------------------------------------------------------- the card: open, stream, close (again after a re-connect) */
+static unsigned char gPc[48]; static int gPl; static unsigned gMaxPay;
+static struct libusb_transfer *gX[NXFER];
+static int openCard(int info, int fmt, int frm, const char *name, const char *card) {
+    gVcIf = gVsIf = gEp = -1;
+    H = libusb_open_device_with_vid_pid(NULL, VID, PID);
+    if (!H) { fprintf(stderr, "uvcraw: card %04X:%04X not found or not openable\n", VID, PID); return -1; }
+    struct libusb_config_descriptor *cfg;
+    if (libusb_get_active_config_descriptor(libusb_get_device(H), &cfg)) { fprintf(stderr, "uvcraw: no config\n"); return -1; }
+    const struct libusb_interface_descriptor *vs0 = NULL;
+    for (int i = 0; i < cfg->bNumInterfaces; i++) {
+        const struct libusb_interface *it = &cfg->interface[i];
+        for (int a = 0; a < it->num_altsetting; a++) {
+            const struct libusb_interface_descriptor *d = &it->altsetting[a];
+            if (d->bInterfaceClass == 14 && d->bInterfaceSubClass == 1) gVcIf = d->bInterfaceNumber;
+            if (d->bInterfaceClass == 14 && d->bInterfaceSubClass == 2) {
+                gVsIf = d->bInterfaceNumber;
+                if (a == 0) vs0 = d;
+                for (int e = 0; e < d->bNumEndpoints; e++) {
+                    const struct libusb_endpoint_descriptor *ep = &d->endpoint[e];
+                    if (!(ep->bEndpointAddress & 0x80)) continue;
+                    int type = ep->bmAttributes & 3;
+                    if (info) fprintf(stderr, "VS alt %d: endpoint 0x%02X %s, max packet %d\n", a, ep->bEndpointAddress,
+                                      type == 1 ? "isochronous" : type == 2 ? "bulk" : "other", ep->wMaxPacketSize);
+                    if (a == 0 && type == 2) gEp = ep->bEndpointAddress;
+                }
+            }
+        }
+    }
+    if (gVsIf < 0 || !vs0) { fprintf(stderr, "uvcraw: no video streaming interface\n"); return -1; }
+    if (info) { listFormats(vs0); return 2; }
+    if (gEp < 0) { fprintf(stderr, "uvcraw: the card streams isochronously: not written\n"); return -1; }
+
+    libusb_set_auto_detach_kernel_driver(H, 1);
+    int r;
+    if (gVcIf >= 0 && (r = libusb_claim_interface(H, gVcIf))) fprintf(stderr, "uvcraw: claim control interface %d: %s (going on)\n", gVcIf, libusb_error_name(r));
+    if ((r = libusb_claim_interface(H, gVsIf))) {
+        fprintf(stderr, "uvcraw: claim streaming interface %d: %s\n", gVsIf, libusb_error_name(r));
+        if (r == LIBUSB_ERROR_ACCESS && geteuid() != 0)
+            fprintf(stderr, "uvcraw: macOS's camera service (UVCAssistant) holds the card; libusb can take the device over from it only as root: run with sudo\n");
+        return -1;
+    }
+    if (name && setName(name)) fprintf(stderr, "uvcraw: the name may not be set\n");
+
+    unsigned ival = 0;
+    if (!pickFormat(vs0, &fmt, &frm, &ival)) { fprintf(stderr, "uvcraw: no uncompressed format\n"); return -1; }
+    unsigned char *pc = gPc; memset(pc, 0, sizeof gPc);
+    pc[0] = 1; pc[2] = fmt; pc[3] = frm; memcpy(pc + 4, &ival, 4);
+    int pl = 34; gPl = 34;
+    if ((r = ctrl(1, 0x01, 1, pc, pl)) < 0) { pl = gPl = 26; r = ctrl(1, 0x01, 1, pc, pl); }
+    if (r < 0) { fprintf(stderr, "uvcraw: probe set: %s\n", libusb_error_name(r)); return -1; }
+    if ((r = ctrl(0, 0x81, 1, pc, pl)) < 0) { fprintf(stderr, "uvcraw: probe get: %s\n", libusb_error_name(r)); return -1; }
+    unsigned iv = pc[4] | pc[5] << 8 | pc[6] << 16 | (unsigned)pc[7] << 24;
+    unsigned maxFrame = pc[18] | pc[19] << 8 | pc[20] << 16 | (unsigned)pc[21] << 24;
+    unsigned maxPay = pc[22] | pc[23] << 8 | pc[24] << 16 | (unsigned)pc[25] << 24;
+    if ((r = ctrl(1, 0x01, 2, pc, pl)) < 0) { fprintf(stderr, "uvcraw: commit: %s\n", libusb_error_name(r)); return -1; }
+    /* the card settings after the commit: starting the stream can put the card's picture processing back */
+    if (card && setCard(card)) fprintf(stderr, "uvcraw: going on with the card as it is\n");
+    fprintf(stderr, "uvcraw: format %d frame %d, %.2f fps, frame %u bytes, payload %u bytes, bulk endpoint 0x%02X%s\n",
+            fmt, frm, iv ? 1e7 / iv : 0.0, maxFrame, maxPay, gEp, gDecode ? ", decoding" : "");
+    if (maxPay == 0 || maxPay > (16u << 20)) maxPay = 512 * 1024;
+    gMaxPay = maxPay;
+    return 0;
+}
+static int startXfers(void) {
+    libusb_clear_halt(H, gEp);   /* a run stopped mid-transfer can leave the endpoint stalled */
+    gLost = 0;
+    for (int i = 0; i < NXFER; i++) {
+        if (!gX[i]) { gX[i] = libusb_alloc_transfer(0); gX[i]->buffer = malloc(gMaxPay); }
+        libusb_fill_bulk_transfer(gX[i], H, gEp, gX[i]->buffer, gMaxPay, onXfer, NULL, 1000);
+        int r = libusb_submit_transfer(gX[i]);
+        if (r) { fprintf(stderr, "uvcraw: submit: %s\n", libusb_error_name(r)); return -1; }
+        gInFlight++;
+    }
+    return 0;
+}
+static void stopXfers(void) {
+    for (int i = 0; i < NXFER; i++) if (gX[i]) libusb_cancel_transfer(gX[i]);
+    for (int k = 0; k < 50 && gInFlight > 0; k++) { struct timeval tv = {0, 20000}; libusb_handle_events_timeout_completed(NULL, &tv, NULL); }
+}
+static void closeCard(int keep) {
+    libusb_release_interface(H, gVsIf);
+    if (gVcIf >= 0) libusb_release_interface(H, gVcIf);
+    if (!keep) {     /* hand the card back to macOS's camera service */
+        int a1 = libusb_attach_kernel_driver(H, gVsIf);
+        int a0 = gVcIf >= 0 ? libusb_attach_kernel_driver(H, gVcIf) : 0;
+        if (a1 && a1 != LIBUSB_ERROR_NOT_FOUND && a1 != LIBUSB_ERROR_NOT_SUPPORTED)
+            fprintf(stderr, "uvcraw: hand back: %s / %s\n", libusb_error_name(a1), libusb_error_name(a0));
+    }
+    libusb_close(H); H = NULL;
+}
+
+
 
 static void usage(void) {
     fprintf(stderr, "usage: uvcraw [--info] [--card tag|conv|off] [--name TEXT] [--keep] [-f FORMAT] [-r FRAME] [-n BYTES]\n"
@@ -514,6 +630,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--decode")) gDecode = 1;
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
         else if (!strcmp(argv[i], "--rows")) gRows = 1;
+        else if (!strcmp(argv[i], "--serve")) { gServe = 1; keep = 1; }
         else if (!strcmp(argv[i], "--mono")) gMono = 1;
         else if (!strcmp(argv[i], "--card") && i + 1 < argc) card = argv[++i];
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
@@ -556,63 +673,8 @@ int main(int argc, char **argv) {
     }
     if (!gDecode) { gOut = out ? fopen(out, "wb") : stdout; if (!gOut) { perror(out); return 1; } }
     if (libusb_init(NULL)) { fprintf(stderr, "uvcraw: libusb_init failed\n"); return 1; }
-    H = libusb_open_device_with_vid_pid(NULL, VID, PID);
-    if (!H) { fprintf(stderr, "uvcraw: card %04X:%04X not found or not openable\n", VID, PID); return 1; }
-    struct libusb_config_descriptor *cfg;
-    if (libusb_get_active_config_descriptor(libusb_get_device(H), &cfg)) { fprintf(stderr, "uvcraw: no config\n"); return 1; }
-    const struct libusb_interface_descriptor *vs0 = NULL;
-    for (int i = 0; i < cfg->bNumInterfaces; i++) {
-        const struct libusb_interface *it = &cfg->interface[i];
-        for (int a = 0; a < it->num_altsetting; a++) {
-            const struct libusb_interface_descriptor *d = &it->altsetting[a];
-            if (d->bInterfaceClass == 14 && d->bInterfaceSubClass == 1) gVcIf = d->bInterfaceNumber;
-            if (d->bInterfaceClass == 14 && d->bInterfaceSubClass == 2) {
-                gVsIf = d->bInterfaceNumber;
-                if (a == 0) vs0 = d;
-                for (int e = 0; e < d->bNumEndpoints; e++) {
-                    const struct libusb_endpoint_descriptor *ep = &d->endpoint[e];
-                    if (!(ep->bEndpointAddress & 0x80)) continue;
-                    int type = ep->bmAttributes & 3;
-                    if (info) fprintf(stderr, "VS alt %d: endpoint 0x%02X %s, max packet %d\n", a, ep->bEndpointAddress,
-                                      type == 1 ? "isochronous" : type == 2 ? "bulk" : "other", ep->wMaxPacketSize);
-                    if (a == 0 && type == 2) gEp = ep->bEndpointAddress;
-                }
-            }
-        }
-    }
-    if (gVsIf < 0 || !vs0) { fprintf(stderr, "uvcraw: no video streaming interface\n"); return 1; }
-    if (info) { listFormats(vs0); return 0; }
-    if (gEp < 0) { fprintf(stderr, "uvcraw: the card streams isochronously: not written\n"); return 1; }
-
-    libusb_set_auto_detach_kernel_driver(H, 1);
-    int r;
-    if (gVcIf >= 0 && (r = libusb_claim_interface(H, gVcIf))) fprintf(stderr, "uvcraw: claim control interface %d: %s (going on)\n", gVcIf, libusb_error_name(r));
-    if ((r = libusb_claim_interface(H, gVsIf))) {
-        fprintf(stderr, "uvcraw: claim streaming interface %d: %s\n", gVsIf, libusb_error_name(r));
-        if (r == LIBUSB_ERROR_ACCESS && geteuid() != 0)
-            fprintf(stderr, "uvcraw: macOS's camera service (UVCAssistant) holds the card; libusb can take the device over from it only as root: run with sudo\n");
-        return 1;
-    }
-    if (name && setName(name)) fprintf(stderr, "uvcraw: the name may not be set\n");
-
-    unsigned ival = 0;
-    if (!pickFormat(vs0, &fmt, &frm, &ival)) { fprintf(stderr, "uvcraw: no uncompressed format\n"); return 1; }
-    unsigned char pc[48]; memset(pc, 0, sizeof pc);
-    pc[0] = 1; pc[2] = fmt; pc[3] = frm; memcpy(pc + 4, &ival, 4);
-    int pl = 34;
-    if ((r = ctrl(1, 0x01, 1, pc, pl)) < 0) { pl = 26; r = ctrl(1, 0x01, 1, pc, pl); }
-    if (r < 0) { fprintf(stderr, "uvcraw: probe set: %s\n", libusb_error_name(r)); return 1; }
-    if ((r = ctrl(0, 0x81, 1, pc, pl)) < 0) { fprintf(stderr, "uvcraw: probe get: %s\n", libusb_error_name(r)); return 1; }
-    unsigned iv = pc[4] | pc[5] << 8 | pc[6] << 16 | (unsigned)pc[7] << 24;
-    unsigned maxFrame = pc[18] | pc[19] << 8 | pc[20] << 16 | (unsigned)pc[21] << 24;
-    unsigned maxPay = pc[22] | pc[23] << 8 | pc[24] << 16 | (unsigned)pc[25] << 24;
-    if ((r = ctrl(1, 0x01, 2, pc, pl)) < 0) { fprintf(stderr, "uvcraw: commit: %s\n", libusb_error_name(r)); return 1; }
-    /* the card settings after the commit: starting the stream can put the card's picture processing back */
-    if (card && setCard(card)) fprintf(stderr, "uvcraw: going on with the card as it is\n");
-    fprintf(stderr, "uvcraw: format %d frame %d, %.2f fps, frame %u bytes, payload %u bytes, bulk endpoint 0x%02X%s\n",
-            fmt, frm, iv ? 1e7 / iv : 0.0, maxFrame, maxPay, gEp, gDecode ? ", decoding" : "");
-    if (maxPay == 0 || maxPay > (16u << 20)) maxPay = 512 * 1024;
-
+    if (info) return openCard(1, fmt, frm, NULL, NULL) == 2 ? 0 : 1;
+    if (openCard(0, fmt, frm, name, card)) return 1;
     signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGPIPE, SIG_IGN);
     gRing = malloc(RING);
     pthread_t wt, pt, at; int hasPt = 0, hasAt = 0;
@@ -621,15 +683,8 @@ int main(int argc, char **argv) {
         pthread_create(&pt, NULL, picWriter, NULL); hasPt = 1;
         if (gApipe) { pthread_create(&at, NULL, audWriter, NULL); hasAt = 1; }
     } else pthread_create(&wt, NULL, writer, NULL);
-    libusb_clear_halt(H, gEp);   /* a run stopped mid-transfer can leave the endpoint stalled */
-    struct libusb_transfer *x[NXFER];
-    for (int i = 0; i < NXFER; i++) {
-        x[i] = libusb_alloc_transfer(0);
-        unsigned char *buf = malloc(maxPay);
-        libusb_fill_bulk_transfer(x[i], H, gEp, buf, maxPay, onXfer, NULL, 1000);
-        if ((r = libusb_submit_transfer(x[i]))) { fprintf(stderr, "uvcraw: submit: %s\n", libusb_error_name(r)); return 1; }
-    }
-    double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0;
+    if (startXfers()) return 1;
+    double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0, nReopen = 0;
     while (!gStop) {
         struct timeval tv = {0, 100000};
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
@@ -638,13 +693,26 @@ int main(int argc, char **argv) {
          * the stream and puts the card's picture processing back: checked once a second */
         if (t - tw >= 1) {
             if (gBytes != bw) tData = t;
-            if (card && strcmp(card, "off") && cardRead(0xF6B0) != 0) {
+            int sharp = card && strcmp(card, "off") ? cardRead(0xF6B0) : 0;
+            if (sharp < 0) gLost = 1;
+            if (gLost) {
+                if (!gServe) { fprintf(stderr, "uvcraw: the card is gone (it re-connected): stopping (--serve re-opens it)\n"); gStop = 1; break; }
+                fprintf(stderr, "uvcraw: the card is gone (it re-connected): opening it again\n");
+                stopXfers(); closeCard(1); nReopen++;
+                while (!gStop) {      /* it comes back as a new device: wait for it, take it, set it up */
+                    { struct timeval tv = {1, 0}; select(0, NULL, NULL, NULL, &tv); }
+                    if (!openCard(0, fmt, frm, NULL, card) && !startXfers()) break;
+                    if (H) { stopXfers(); closeCard(1); }
+                }
+                tData = tw = now(); bw = gBytes; continue;
+            }
+            if (sharp > 0) {
                 nReset++; fprintf(stderr, "uvcraw: the card's settings were reset (sharpening on): setting them again\n");
                 setCard(card);
             }
             if (t - tData >= 1.5) {     /* no data: the stream again (probe, commit, settings) */
                 nRestart++; fprintf(stderr, "uvcraw: no data for %.1f s: restarting the stream\n", t - tData);
-                ctrl(1, 0x01, 1, pc, pl); ctrl(0, 0x81, 1, pc, pl); ctrl(1, 0x01, 2, pc, pl);
+                ctrl(1, 0x01, 1, gPc, gPl); ctrl(0, 0x81, 1, gPc, gPl); ctrl(1, 0x01, 2, gPc, gPl);
                 libusb_clear_halt(H, gEp);
                 if (card) setCard(card);
                 tData = t;
@@ -661,24 +729,15 @@ int main(int argc, char **argv) {
             tl = t; b0 = gBytes; f0 = gFrames; p0 = dPieces;
         }
     }
-    for (int i = 0; i < NXFER; i++) libusb_cancel_transfer(x[i]);
-    struct timeval tv = {0, 200000};
-    libusb_handle_events_timeout_completed(NULL, &tv, NULL);
+    if (H) stopXfers();
     pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu);
     pthread_mutex_lock(&gPubMu); pthread_cond_broadcast(&gPubCv); pthread_mutex_unlock(&gPubMu);
     pthread_mutex_lock(&gAMu); pthread_cond_broadcast(&gACv); pthread_mutex_unlock(&gAMu);
     pthread_join(wt, NULL);
     (void)hasPt; (void)hasAt;     /* the output threads may sit in open() waiting for a reader: not joined */
-    libusb_release_interface(H, gVsIf);
-    if (gVcIf >= 0) libusb_release_interface(H, gVcIf);
-    if (!keep) {     /* hand the card back to macOS's camera service */
-        int a1 = libusb_attach_kernel_driver(H, gVsIf);
-        int a0 = gVcIf >= 0 ? libusb_attach_kernel_driver(H, gVcIf) : 0;
-        if (a1 && a1 != LIBUSB_ERROR_NOT_FOUND && a1 != LIBUSB_ERROR_NOT_SUPPORTED)
-            fprintf(stderr, "uvcraw: hand back: %s / %s\n", libusb_error_name(a1), libusb_error_name(a0));
-    }
-    libusb_close(H); libusb_exit(NULL);
-    if (nReset || nRestart) fprintf(stderr, "uvcraw: recovered: card settings put back %lld times, stream restarted %lld times\n", nReset, nRestart);
+    if (H) closeCard(keep);
+    libusb_exit(NULL);
+    if (nReset || nRestart || nReopen) fprintf(stderr, "uvcraw: recovered: card settings put back %lld times, stream restarted %lld times, card re-opened %lld times\n", nReset, nRestart, nReopen);
     fprintf(stderr, "uvcraw: repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB; %lld bytes, %lld frames, %lld transfers (bytes min %lld avg %lld max %lld)\n",
             gDups, gDrop >> 20, gSkip >> 20, gBytes, gFrames, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
     return 0;
