@@ -325,7 +325,20 @@ static void audPut(short l, short r) {
     pthread_mutex_lock(&gAMu); gAw += 2; pthread_cond_signal(&gACv); pthread_mutex_unlock(&gAMu);
 }
 
+static void decodeEntries(const unsigned char *p, size_t n);
+/* the ring hands over chunks of any length: entries cut by a chunk end are finished from a carry */
+static unsigned char dCarry[4]; static size_t dNc;
 static void decodeBytes(const unsigned char *p, size_t n) {
+    if (dNc) {
+        while (dNc < 4 && n) { dCarry[dNc++] = *p++; n--; }
+        if (dNc < 4) return;
+        decodeEntries(dCarry, 4); dNc = 0;
+    }
+    size_t whole = n & ~(size_t)3;
+    decodeEntries(p, whole);
+    for (size_t i = whole; i < n; i++) dCarry[dNc++] = p[i];
+}
+static void decodeEntries(const unsigned char *p, size_t n) {
     for (size_t i = 0; i + 4 <= n; i += 4) {
         int y1 = p[i + 2];
         if (y1 < 30) continue;
@@ -369,7 +382,7 @@ static void *decoder(void *a) {
         while (gWr == gRd && !gStop) pthread_cond_wait(&gCv, &gMu);
         unsigned long long w = gWr; pthread_mutex_unlock(&gMu);
         if (gStop) break;
-        if (w - gRd > LAG) { gSkip += w - gRd; gRd = w; inPiece = 0; continue; }
+        if (w - gRd > LAG) { unsigned long long sk = (w - gRd) & ~3ull; gSkip += sk; gRd += sk; inPiece = 0; continue; }   /* whole entries only */
         size_t o = (size_t)(gRd % RING), k = (size_t)(w - gRd);
         if (k > RING - o) k = RING - o;
         if (k > piece - inPiece) k = piece - inPiece;
