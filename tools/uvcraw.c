@@ -457,7 +457,7 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
-    int info = 0, fmt = 0, frm = 0, keep = 0; const char *out = NULL, *card = NULL, *name = NULL;
+    int info = 0, fmt = 0, frm = 0, keep = 0; const char *out = NULL, *card = NULL, *name = NULL, *from = NULL;
     char lutPath[1024], convPath[1024];
     { const char *s = strrchr(argv[0], '/'); int d = s ? (int)(s - argv[0]) : 1;
       snprintf(lutPath, sizeof lutPath, "%.*s/convlut.npy", d, s ? argv[0] : ".");
@@ -481,12 +481,33 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) frm = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) gLimit = atoll(argv[++i]);
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(argv[i], "--from") && i + 1 < argc) from = argv[++i];
         else { usage(); return 2; }
     }
     if (gDecode && !gPipe) { fprintf(stderr, "uvcraw: --decode needs --pipe\n"); return 2; }
     if (gTlog && !gStamps) { fprintf(stderr, "uvcraw: --tlog needs --stamps\n"); return 2; }
     if (gK < 1 || gK > 64) { fprintf(stderr, "uvcraw: -k 1..64\n"); return 2; }
     if (gDecode && (loadLut(lutPath) || loadConv(convPath))) return 1;
+    if (from) {      /* test the decoder offline: a saved grab (whole frames, no headers) through the live path */
+        if (!gDecode) { fprintf(stderr, "uvcraw: --from needs --decode\n"); return 2; }
+        FILE *f = fopen(from, "rb"); if (!f) { perror(from); return 1; }
+        gRing = malloc(RING); signal(SIGPIPE, SIG_IGN);
+        pthread_t wt, pt, at;
+        pthread_create(&wt, NULL, decoder, NULL); pthread_create(&pt, NULL, picWriter, NULL);
+        if (gApipe) pthread_create(&at, NULL, audWriter, NULL);
+        static unsigned char b[15360]; size_t n, inFrame = FB; double t0 = now();
+        while ((n = fread(b, 1, sizeof b, f)) > 0) {
+            if (inFrame >= FB) { gFrames++; frameStart(); inFrame = 0; }
+            data(b, n); gBytes += n; inFrame += n;
+            while (gWr - gRd > (1 << 20)) usleep(200);
+        }
+        while (gWr != gRd) usleep(1000);
+        double t = now() - t0; gStop = 1;
+        pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu); pthread_join(wt, NULL);
+        fprintf(stderr, "uvcraw: --from: %lld frames (repeats dropped %lld) in %.2f s = %.0f frames/s; %lld pieces, lines %lld (not 773 long: %lld), fields %lld (odd: %lld), %s, sound samples %lld\n",
+                gFrames, gDups, t, gFrames / t, dPieces, dLines, dBadLines, dFields, dBadFields, dInter ? "480i" : "240p", (long long)dSnd);
+        return 0;
+    }
     if (!gDecode) { gOut = out ? fopen(out, "wb") : stdout; if (!gOut) { perror(out); return 1; } }
     if (libusb_init(NULL)) { fprintf(stderr, "uvcraw: libusb_init failed\n"); return 1; }
     H = libusb_open_device_with_vid_pid(NULL, VID, PID);
