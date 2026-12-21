@@ -234,6 +234,7 @@ static void *writer(void *a) {
 static unsigned char *gLut;                      /* (Y0 << 16 | Cb << 8 | Cr) -> R G B, from convlut.npy */
 static unsigned char gField[2][NL + 1][LW][3];   /* row NL = spare row for lines past the end */
 static int dPrevL = 38, dCol, dRow, dFld, dPrev49, dInter, dLens[8], dNl, dHdrLeft;
+static long long dGapFix;   /* lines put right after a frame lost in the card */
 static long long dLines, dBadLines, dFields, dBadFields, dSnd, dPieces, dLastStart = -1, dPicN;
 static int M[12];                                /* the card's integer conversion (data/convint.txt) */
 static float Ai[9], Cc[3];
@@ -417,17 +418,34 @@ static void decodeEntries(const unsigned char *p, size_t n) {
         int lv = y1;
         if (lv >= 47 && dPrevL < 45) {               /* a line starts */
             int v49 = lv == 49;
-            if (dLastStart >= 0) { dLines++; if (dPicN - dLastStart != LW) dBadLines++; }
+            long long llen = dLastStart >= 0 ? dPicN - dLastStart : LW;
+            if (dLastStart >= 0) { dLines++; if (llen != LW) dBadLines++; }
             dLastStart = dPicN;
+            /* a line of the wrong length in 240p: the card lost a frame in it (about 202,690 samples: the M64's
+             * rate / the HDMI rate x 203,299). Lines are exactly 773 samples, so the length says how many line
+             * starts went with it: the whole number of lines nearest to (length + 202,690) / 773. The rows after
+             * the gap then go where they belong (counted on, they sat about a line low until the next field) */
+            int jump = 0;
+            if (llen != LW && !dInter && llen > 0 && llen < 4 * LW) {
+                long long k = (llen + 202690 + LW / 2) / LW;
+                jump = (int)(k - 1); dGapFix++;
+            }
+            if (llen != LW && getenv("UVCRAW_DEBUG")) fprintf(stderr, "bad line: length %lld, row %d, field %lld, jump %d\n", llen, dRow, dFields, jump);
             if (v49 && !dPrev49) {                   /* first vertical-sync line: a new field */
                 int flen = dRow + 1; dFields++;
                 if (gFlog) flogField(dBase + i);
                 if (flen == 262 || flen == 263) {
                     dLens[dNl++ % 8] = flen;
-                    dInter = 0; for (int k = 0; k < 8 && k < dNl; k++) if (dLens[k] == 262) dInter = 1;
+                    /* 480i = fields of 262 and 263 in turn: at least 3 of the last 8 (a lost frame makes a single
+                     * 262 in 240p, which switched the output to the other field buffer for 8 fields: a freeze) */
+                    { int n262 = 0; for (int k = 0; k < 8 && k < dNl; k++) n262 += dLens[k] == 262; dInter = n262 >= 3; }
                     dFld = dInter ? (flen == 263) : 0;
-                } else dBadFields++;
+                } else { dBadFields++; if (getenv("UVCRAW_DEBUG")) fprintf(stderr, "odd field: %d lines (field %lld)\n", flen, dFields); }
                 dRow = 0;
+            } else if (jump) {           /* past the gap: on by the lines lost, into the next field if it wraps */
+                dRow += 1 + jump;
+                while (dRow >= 263) { dRow -= 263; dFields++; }
+                dPrev49 = 0;
             } else dRow++;
             dPrev49 = v49; dCol = 0;
         } else dCol++;
@@ -750,8 +768,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s (new %.2f/s: the source sends %s), repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
                     t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), ((gFrames - f0) - (gDups - d0)) / (t - tl), "59.99: less = frames lost in the card", gDups, gDrop >> 20, gSkip >> 20, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
             if (gDecode)
-                fprintf(stderr, "uvcraw: decode: %.0f pieces/s, pictures out %lld (replaced unsent %lld, rows out %lld), lines %lld (not 773 long: %lld), fields %lld (odd: %lld), %s, sound %.0f samples/s%s\n",
-                        (dPieces - p0) / (t - tl), gPicOut, gPicLost, gRowsOut, dLines, dBadLines, dFields, dBadFields, dInter ? "480i" : "240p",
+                fprintf(stderr, "uvcraw: decode: %.0f pieces/s, pictures out %lld (replaced unsent %lld, rows out %lld), lines %lld (not 773 long: %lld, gaps put right %lld), fields %lld (odd: %lld), %s, sound %.0f samples/s%s\n",
+                        (dPieces - p0) / (t - tl), gPicOut, gPicLost, gRowsOut, dLines, dBadLines, dGapFix, dFields, dBadFields, dInter ? "480i" : "240p",
                         dSnd / (t - t0), gAudLost ? " (sound dropped: nobody reading)" : "");
             tl = t; b0 = gBytes; f0 = gFrames; p0 = dPieces; d0 = gDups;
         }
