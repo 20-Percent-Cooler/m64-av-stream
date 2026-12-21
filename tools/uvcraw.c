@@ -15,9 +15,12 @@
  *   -f FORMAT -r FRAME   UVC format / frame index (default: the uncompressed format's 1920x1080 frame)
  *   -n BYTES             stop after this many payload bytes
  *   --mark               raw mode: a 16-byte marker "UVCRAW-FRAME\0\0\0\0" before each new frame
+ *   --all                keep frames that repeat the one before (default: dropped, as the M64 stream repeats only
+ *                        when the card does; an ordinary picture, e.g. a loop test, needs them)
  *   --card MODE          set the card's registers first, over USB (works while this program holds the card):
  *                        tag  = pass-through, exact green / red / tag bytes (0xF030=02 0xF039=00)
  *                        conv = pass-through, the card converts to YUV (0xF030=00 0xF039=04): what --decode needs
+ *                        plain = an ordinary picture, 1:1 and the card's processing off (the usual capture setting)
  *                        off  = what the card had after plugging in
  *   --name TEXT          set the EDID monitor name the card serves (chip memory, as cardname.py): "MR AV Adapter"
  *                        makes a ModRetro M64 send its raw stream (restart the console after). Handing the card back
@@ -134,10 +137,11 @@ static int setCard(const char *mode) {
     if (!strcmp(mode, "off")) { int o[][2] = {{0xF039, 0xA4}, {0xF030, 0x10}, {0xF600, 0x01}}; for (int i = 0; i < 3; i++) { regs[n][0] = o[i][0]; regs[n++][1] = o[i][1]; } }
     else {
         for (int i = 0; i < 6; i++) { regs[n][0] = on[i][0]; regs[n++][1] = on[i][1]; }
-        int conv = !strcmp(mode, "conv");
-        if (!conv && strcmp(mode, "tag")) { fprintf(stderr, "uvcraw: --card tag, conv or off\n"); return -1; }
-        regs[n][0] = 0xF039; regs[n++][1] = conv ? 0x04 : 0x00;
-        regs[n][0] = 0xF030; regs[n++][1] = conv ? 0x00 : 0x02;
+        int conv = !strcmp(mode, "conv"), plain = !strcmp(mode, "plain");
+        if (!conv && !plain && strcmp(mode, "tag")) { fprintf(stderr, "uvcraw: --card tag, conv, plain or off\n"); return -1; }
+        /* plain: an ordinary picture, 1:1 and no processing (the usual capture setting), normal input */
+        regs[n][0] = 0xF039; regs[n++][1] = plain ? 0xA4 : conv ? 0x04 : 0x00;
+        regs[n][0] = 0xF030; regs[n++][1] = plain ? 0x10 : conv ? 0x00 : 0x02;
     }
     int bad = 0;
     for (int i = 0; i < n; i++) {
@@ -182,6 +186,7 @@ static double arrival(unsigned long long pos) {   /* arrival time of the byte be
 #define HEADN 65536
 static unsigned char gHead[HEADN], gPrevHead[HEADN];
 static size_t gIn; static int gDropFrame; static long long gDups;
+static int gAll;   /* --all: keep frames that repeat the last one (an ordinary picture repeats; the M64 stream only when the card does) */
 /* --flog FILE (timing study): "F mac-time frame repeat" per USB frame, "V field frame byte-offset" per decoded field
  * start: where a field starts inside the card's frames is the source's own clock, the arrival is the card's */
 static FILE *gFlog; static pthread_mutex_t gFlMu = PTHREAD_MUTEX_INITIALIZER;
@@ -198,7 +203,7 @@ static void data(const unsigned char *p, size_t n) {
         size_t k = n < HEADN - gIn ? n : HEADN - gIn;
         memcpy(gHead + gIn, p, k); gIn += k; p += k; n -= k;
         if (gIn == HEADN) {
-            int dup = !memcmp(gHead, gPrevHead, HEADN);
+            int dup = !gAll && !memcmp(gHead, gPrevHead, HEADN);
             if (gFlog) { pthread_mutex_lock(&gFlMu); fprintf(gFlog, "F %.6f %lld %d\n", gFrameT, gFrames, dup); pthread_mutex_unlock(&gFlMu); }
             if (dup) { gDropFrame = 1; gDups++; }
             else {
@@ -665,6 +670,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--decode")) gDecode = 1;
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
         else if (!strcmp(argv[i], "--rows")) gRows = 1;
+        else if (!strcmp(argv[i], "--all")) gAll = 1;
         else if (!strcmp(argv[i], "--xfers") && i + 1 < argc) { gNx = atoi(argv[++i]); if (gNx < 1 || gNx > MAXXFER) { fprintf(stderr, "uvcraw: --xfers 1..%d\n", MAXXFER); return 2; } }
         else if (!strcmp(argv[i], "--flog") && i + 1 < argc) { gFlog = fopen(argv[++i], "w"); if (!gFlog) { perror(argv[i]); return 1; } }
         else if (!strcmp(argv[i], "--serve")) { gServe = 1; keep = 1; }
