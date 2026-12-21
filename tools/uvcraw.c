@@ -594,7 +594,6 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (name && setName(name)) fprintf(stderr, "uvcraw: the name may not be set\n");
-    if (card && setCard(card)) fprintf(stderr, "uvcraw: going on with the card as it is\n");
 
     unsigned ival = 0;
     if (!pickFormat(vs0, &fmt, &frm, &ival)) { fprintf(stderr, "uvcraw: no uncompressed format\n"); return 1; }
@@ -608,6 +607,8 @@ int main(int argc, char **argv) {
     unsigned maxFrame = pc[18] | pc[19] << 8 | pc[20] << 16 | (unsigned)pc[21] << 24;
     unsigned maxPay = pc[22] | pc[23] << 8 | pc[24] << 16 | (unsigned)pc[25] << 24;
     if ((r = ctrl(1, 0x01, 2, pc, pl)) < 0) { fprintf(stderr, "uvcraw: commit: %s\n", libusb_error_name(r)); return 1; }
+    /* the card settings after the commit: starting the stream can put the card's picture processing back */
+    if (card && setCard(card)) fprintf(stderr, "uvcraw: going on with the card as it is\n");
     fprintf(stderr, "uvcraw: format %d frame %d, %.2f fps, frame %u bytes, payload %u bytes, bulk endpoint 0x%02X%s\n",
             fmt, frm, iv ? 1e7 / iv : 0.0, maxFrame, maxPay, gEp, gDecode ? ", decoding" : "");
     if (maxPay == 0 || maxPay > (16u << 20)) maxPay = 512 * 1024;
