@@ -92,6 +92,7 @@ def rebuild(coarse,tol,low,st):
 from sounddec import SoundDecoder
 DEC=SoundDecoder(_m)
 
+rowend=[]
 store=np.zeros((2*NL+1)*LW*3,np.uint8); flat=store.reshape(-1,3); fields=store[:2*NL*LW*3].reshape(2,NL,LW,3); out=np.zeros((H+STRIP,W,3),np.uint8)
 VBL=np.zeros(2*NL+1,bool)                                                  # --flags: which lines are vertical blanking
 # lock state carried from one captured frame to the next
@@ -159,12 +160,15 @@ while True:
     n+=1
     if live:
         if pipef and not inter:
+            rowend.append(int(rows[-1]))      # the N64 line the stream had reached when this HDMI frame ended
             try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
             except BrokenPipeError: break
         try: vid.stdin.write(out.tobytes())
         except BrokenPipeError: break
         now=time.time()
         if now-tl>=5:
+            if rowend:
+                re_=np.array(rowend); print('HDMI frame ended at N64 line: min %d median %d max %d; inside the picture (18-257) %d of %d'%(re_.min(),np.median(re_),re_.max(),((re_>=18)&(re_<258)).sum(),len(re_)),flush=True); rowend.clear()
             print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound %.0f samples/s (last 5 s: %d samples, level L %.0f R %.0f; silence filled in %d, pieces dropped %d)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,na/(now-t0),lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,astat[0] if aud else 0,astat[1] if aud else 0),file=sys.stderr,flush=True); tl=now; lvn=0; lvl=lvr=0.0
             if A.snap:
                 from PIL import Image; Image.fromarray(out).resize((W*3//2,(H+STRIP)*3//2),Image.NEAREST).save(A.snap)
