@@ -19,6 +19,9 @@
  *                        tag  = pass-through, exact green / red / tag bytes (0xF030=02 0xF039=00)
  *                        conv = pass-through, the card converts to YUV (0xF030=00 0xF039=04): what --decode needs
  *                        off  = what the card had after plugging in
+ *   --name TEXT          set the EDID monitor name the card serves (chip memory, as cardname.py): "MR AV Adapter"
+ *                        makes a ModRetro M64 send its raw stream (restart the console after). Handing the card back
+ *                        to macOS resets the chip, and with it the name: use --keep while working with the M64.
  *   --keep               on exit, keep the card from macOS's camera service (default: hand it back)
  *   --stamps             time each decoded piece from the USB arrival of its last byte to the picture going out,
  *                        and print the figures every 5 s (off by default: no clock reads in the data path, so it
@@ -76,6 +79,46 @@ static int cardRead(int a) {
     if (libusb_control_transfer(H, 0xA1, 0x01, 0x0300, HID_IF, q, 8, 500) != 8 || memcmp(q, p, 3)) return -1;
     return q[3];
 }
+/* 4 bytes of chip memory from a (a read answers the 3-byte head, then 4 bytes) */
+static int cardPeek4(int a, unsigned char *out) {
+    unsigned char p[8] = {0xB5, (unsigned char)(a >> 8), (unsigned char)a};
+    if (libusb_control_transfer(H, 0x21, 0x09, 0x0300, HID_IF, p, 8, 500) != 8) return -1;
+    unsigned char q[8];
+    if (libusb_control_transfer(H, 0xA1, 0x01, 0x0300, HID_IF, q, 8, 500) != 8 || memcmp(q, p, 3)) return -1;
+    memcpy(out, q + 3, 4); return 0;
+}
+static int cardPeek(int a, unsigned char *out, int n) { for (int i = 0; i < n; i += 4) if (cardPeek4(a + i, out + i)) return -1; return 0; }
+/* the EDID name: the firmware's copy (0x1C3A) and the DDC memory the HDMI source reads (0xF900, reachable only
+ * while 0xF062 = 0x80 and bit 3 of 0xF063 is clear); cardname.py does the same through the HID driver */
+static int nameSlot(const unsigned char *e) { static const int sl[4] = {54, 72, 90, 108}; for (int i = 0; i < 4; i++) if (!memcmp(e + sl[i], "\0\0\0\xfc", 4)) return sl[i] + 5; return -1; }
+static int setName(const char *name) {
+    static const unsigned char head[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+    unsigned char ddc[128], copy[128], t[13];
+    size_t L = strlen(name); if (L > 13) { fprintf(stderr, "uvcraw: --name: 13 characters at most\n"); return -1; }
+    memset(t, ' ', 13); memcpy(t, name, L); if (L < 13) t[L] = '\n';
+    int o62 = cardRead(0xF062), o63 = cardRead(0xF063);
+    if (o62 < 0 || o63 < 0) { fprintf(stderr, "uvcraw: --name: card registers not readable\n"); return -1; }
+    cardWrite(0xF063, o63 & ~0x08); cardWrite(0xF062, 0x80);
+    int ok = !cardPeek(0xF900, ddc, 128);
+    if (ok && !memcmp(ddc, head, 8) && nameSlot(ddc) > 0) {
+        unsigned char nw[128]; memcpy(nw, ddc, 128); memcpy(nw + nameSlot(ddc), t, 13);
+        int sum = 0; for (int i = 0; i < 127; i++) sum += nw[i]; nw[127] = (unsigned char)(-sum);
+        for (int i = 0; i < 128; i++) if (nw[i] != ddc[i]) cardWrite(0xF900 + i, nw[i]);
+        cardPeek(0xF900, ddc, 128);
+    } else ok = 0;
+    cardWrite(0xF062, o62); cardWrite(0xF063, o63);
+    if (!ok) { fprintf(stderr, "uvcraw: --name: no EDID with a name descriptor at 0xF900\n"); return -1; }
+    if (!cardPeek(0x1C3A, copy, 128) && !memcmp(copy, head, 8) && nameSlot(copy) > 0) {
+        unsigned char nw[128]; memcpy(nw, copy, 128); memcpy(nw + nameSlot(copy), t, 13);
+        int sum = 0; for (int i = 0; i < 127; i++) sum += nw[i]; nw[127] = (unsigned char)(-sum);
+        for (int i = 0; i < 128; i++) if (nw[i] != copy[i]) cardWrite(0x1C3A + i, nw[i]);
+    }
+    int k = nameSlot(ddc), sum = 0; for (int i = 0; i < 128; i++) sum += ddc[i];
+    fprintf(stderr, "uvcraw: card now serves the name '%.*s'%s (restart the console to make it look again)\n",
+            (int)(memchr(ddc + k, '\n', 13) ? (unsigned char *)memchr(ddc + k, '\n', 13) - (ddc + k) : 13), ddc + k, sum % 256 ? ", checksum BAD" : "");
+    return memcmp(ddc + k, t, 13) ? -1 : 0;
+}
+
 static int setCard(const char *mode) {
     static const int on[][2] = {{0xF6B0, 0x00}, {0xF6BE, 0x11}, {0xF6BF, 0x11}, {0xF65C, 0x10}, {0xF65E, 0x10}, {0xF600, 0x80}};
     int regs[12][2], n = 0;
@@ -408,13 +451,13 @@ static void LIBUSB_CALL onXfer(struct libusb_transfer *t) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: uvcraw [--info] [--card tag|conv|off] [--keep] [-f FORMAT] [-r FRAME] [-n BYTES]\n"
+    fprintf(stderr, "usage: uvcraw [--info] [--card tag|conv|off] [--name TEXT] [--keep] [-f FORMAT] [-r FRAME] [-n BYTES]\n"
                     "              [--mark] [-o FILE]                                   raw payload bytes\n"
                     "              --decode --pipe P [--apipe A] [--mono] [-k K] [--stamps] [--tlog FILE]   decoded M64 stream\n");
 }
 
 int main(int argc, char **argv) {
-    int info = 0, fmt = 0, frm = 0, keep = 0; const char *out = NULL, *card = NULL;
+    int info = 0, fmt = 0, frm = 0, keep = 0; const char *out = NULL, *card = NULL, *name = NULL;
     char lutPath[1024], convPath[1024];
     { const char *s = strrchr(argv[0], '/'); int d = s ? (int)(s - argv[0]) : 1;
       snprintf(lutPath, sizeof lutPath, "%.*s/convlut.npy", d, s ? argv[0] : ".");
@@ -427,6 +470,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
         else if (!strcmp(argv[i], "--mono")) gMono = 1;
         else if (!strcmp(argv[i], "--card") && i + 1 < argc) card = argv[++i];
+        else if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
         else if (!strcmp(argv[i], "--pipe") && i + 1 < argc) gPipe = argv[++i];
         else if (!strcmp(argv[i], "--apipe") && i + 1 < argc) gApipe = argv[++i];
         else if (!strcmp(argv[i], "--tlog") && i + 1 < argc) gTlog = argv[++i];
@@ -482,6 +526,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "uvcraw: macOS's camera service (UVCAssistant) holds the card; libusb can take the device over from it only as root: run with sudo\n");
         return 1;
     }
+    if (name && setName(name)) fprintf(stderr, "uvcraw: the name may not be set\n");
     if (card && setCard(card)) fprintf(stderr, "uvcraw: going on with the card as it is\n");
 
     unsigned ival = 0;
