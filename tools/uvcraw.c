@@ -26,6 +26,8 @@
  *                        end: the next one gets a whole picture first), keep the card (--keep), and open the card
  *                        again when it re-connects (taking it from macOS makes it re-connect once, which also makes
  *                        the HDMI source re-connect). Stops on Ctrl-C / SIGTERM.
+ *   --xfers N            transfers waiting for the card (default 96, about 6 ms of stream): too few, and a moment's delay
+ *                        on the Mac makes the card drop whole frames (16: about 1 a second)
  *   --keep               on exit, keep the card from macOS's camera service (default: hand it back)
  *   --rows               with --decode: each piece sends only the picture rows finished since the last one, as records
  *                        "RW" u16 first-row u16 count u16 0 (little-endian) + count x 640 x rgb24 (stream.py --rawrows)
@@ -55,7 +57,8 @@
 
 #define VID 0x345F
 #define PID 0x2131
-#define NXFER 16
+#define MAXXFER 512
+static int gNx = 96;   /* transfers waiting for the card (--xfers): each holds one payload (15 KB, 60 us of stream) */
 #define HID_IF 4
 #define FB (1920 * 1080 * 2)
 
@@ -179,17 +182,27 @@ static double arrival(unsigned long long pos) {   /* arrival time of the byte be
 #define HEADN 65536
 static unsigned char gHead[HEADN], gPrevHead[HEADN];
 static size_t gIn; static int gDropFrame; static long long gDups;
+/* --flog FILE (timing study): "F mac-time frame repeat" per USB frame, "V field frame byte-offset" per decoded field
+ * start: where a field starts inside the card's frames is the source's own clock, the arrival is the card's */
+static FILE *gFlog; static pthread_mutex_t gFlMu = PTHREAD_MUTEX_INITIALIZER;
+#define NFS 256
+static struct { unsigned long long pos; long long frame; } gFs[NFS];   /* ring position where each frame's data starts */
+static volatile unsigned gFsN; static double gFrameT;
 static void frameStart(void) {
     if (gIn && gIn < HEADN && !gDropFrame) put(gHead, gIn);
     gIn = 0; gDropFrame = 0;
+    if (gFlog) gFrameT = now();
 }
 static void data(const unsigned char *p, size_t n) {
     if (gIn < HEADN) {
         size_t k = n < HEADN - gIn ? n : HEADN - gIn;
         memcpy(gHead + gIn, p, k); gIn += k; p += k; n -= k;
         if (gIn == HEADN) {
-            if (!memcmp(gHead, gPrevHead, HEADN)) { gDropFrame = 1; gDups++; }
-            else { memcpy(gPrevHead, gHead, HEADN); if (gMark && !gDecode) put("UVCRAW-FRAME\0\0\0\0", 16); put(gHead, HEADN); }
+            int dup = !memcmp(gHead, gPrevHead, HEADN);
+            if (gFlog) { pthread_mutex_lock(&gFlMu); fprintf(gFlog, "F %.6f %lld %d\n", gFrameT, gFrames, dup); pthread_mutex_unlock(&gFlMu); }
+            if (dup) { gDropFrame = 1; gDups++; }
+            else {
+                if (gFlog) { unsigned k = gFsN % NFS; gFs[k].pos = gWr; gFs[k].frame = gFrames; gFsN++; } memcpy(gPrevHead, gHead, HEADN); if (gMark && !gDecode) put("UVCRAW-FRAME\0\0\0\0", 16); put(gHead, HEADN); }
         }
     } else gIn += n;
     if (n && !gDropFrame) put(p, n);
@@ -384,6 +397,12 @@ static void decodeBytes(const unsigned char *p, size_t n) {
     decodeEntries(p, whole);
     for (size_t i = whole; i < n; i++) dCarry[dNc++] = p[i];
 }
+static unsigned long long dBase;   /* ring position of decodeEntries' p (the carry: approximate) */
+static void flogField(unsigned long long pos) {
+    unsigned n = gFsN; long long fr = -1; unsigned long long st = 0;
+    for (unsigned i = 0; i < NFS && i < n; i++) { unsigned k = (n - 1 - i) % NFS; if (gFs[k].pos <= pos) { fr = gFs[k].frame; st = gFs[k].pos; break; } }
+    pthread_mutex_lock(&gFlMu); fprintf(gFlog, "V %lld %lld %llu\n", dFields, fr, pos - st); pthread_mutex_unlock(&gFlMu);
+}
 static void decodeEntries(const unsigned char *p, size_t n) {
     for (size_t i = 0; i + 4 <= n; i += 4) {
         int y1 = p[i + 2];
@@ -402,6 +421,7 @@ static void decodeEntries(const unsigned char *p, size_t n) {
             dLastStart = dPicN;
             if (v49 && !dPrev49) {                   /* first vertical-sync line: a new field */
                 int flen = dRow + 1; dFields++;
+                if (gFlog) flogField(dBase + i);
                 if (flen == 262 || flen == 263) {
                     dLens[dNl++ % 8] = flen;
                     dInter = 0; for (int k = 0; k < 8 && k < dNl; k++) if (dLens[k] == 262) dInter = 1;
@@ -432,7 +452,7 @@ static void *decoder(void *a) {
         size_t o = (size_t)(gRd % RING), k = (size_t)(w - gRd);
         if (k > RING - o) k = RING - o;
         if (k > piece - inPiece) k = piece - inPiece;
-        decodeBytes(gRing + o, k); gRd += k; inPiece += k;
+        dBase = gRd - dNc; decodeBytes(gRing + o, k); gRd += k; inPiece += k;
         if (inPiece >= piece) {                      /* a piece done: the picture goes out */
             inPiece = 0; dPieces++;
             pthread_mutex_lock(&gPubMu);
@@ -471,7 +491,11 @@ static void listFormats(const struct libusb_interface_descriptor *d) {
             else if (p[2] == 0x05 || p[2] == 0x07) {
                 int w = p[5] | p[6] << 8, h = p[7] | p[8] << 8;
                 unsigned ival = p[21] | p[22] << 8 | p[23] << 16 | (unsigned)p[24] << 24;
-                fprintf(stderr, "   frame %d: %dx%d, default %.2f fps\n", p[3], w, h, ival ? 1e7 / ival : 0);
+                fprintf(stderr, "   frame %d: %dx%d, default %.2f fps, offered:", p[3], w, h, ival ? 1e7 / ival : 0);
+                int nt = p[25];
+                if (nt == 0 && p[0] >= 38) fprintf(stderr, " continuous %.3f..%.3f", 1e7 / (p[30] | p[31] << 8 | p[32] << 16 | (unsigned)p[33] << 24), 1e7 / (p[26] | p[27] << 8 | p[28] << 16 | (unsigned)p[29] << 24));
+                for (int i = 0; i < nt && 26 + 4 * i + 3 < p[0]; i++) { const unsigned char *q = p + 26 + 4 * i; unsigned v = q[0] | q[1] << 8 | q[2] << 16 | (unsigned)q[3] << 24; fprintf(stderr, " %.3f", v ? 1e7 / v : 0.0); }
+                fprintf(stderr, "\n");
             } else if (p[2] == 0x01) fprintf(stderr, "input header: %d formats, endpoint 0x%02X\n", p[3], p[6]);
         }
         len -= p[0]; p += p[0];
@@ -519,7 +543,7 @@ static void LIBUSB_CALL onXfer(struct libusb_transfer *t) {
 
 /* ---------------------------------------------------------------- the card: open, stream, close (again after a re-connect) */
 static unsigned char gPc[48]; static int gPl; static unsigned gMaxPay;
-static struct libusb_transfer *gX[NXFER];
+static struct libusb_transfer *gX[MAXXFER];
 static int openCard(int info, int fmt, int frm, const char *name, const char *card) {
     gVcIf = gVsIf = gEp = -1;
     H = libusb_open_device_with_vid_pid(NULL, VID, PID);
@@ -584,7 +608,7 @@ static int openCard(int info, int fmt, int frm, const char *name, const char *ca
 static int startXfers(void) {
     libusb_clear_halt(H, gEp);   /* a run stopped mid-transfer can leave the endpoint stalled */
     gLost = 0;
-    for (int i = 0; i < NXFER; i++) {
+    for (int i = 0; i < gNx; i++) {
         if (!gX[i]) { gX[i] = libusb_alloc_transfer(0); gX[i]->buffer = malloc(gMaxPay); }
         libusb_fill_bulk_transfer(gX[i], H, gEp, gX[i]->buffer, gMaxPay, onXfer, NULL, 1000);
         int r = libusb_submit_transfer(gX[i]);
@@ -594,7 +618,7 @@ static int startXfers(void) {
     return 0;
 }
 static void stopXfers(void) {
-    for (int i = 0; i < NXFER; i++) if (gX[i]) libusb_cancel_transfer(gX[i]);
+    for (int i = 0; i < gNx; i++) if (gX[i]) libusb_cancel_transfer(gX[i]);
     for (int k = 0; k < 50 && gInFlight > 0; k++) { struct timeval tv = {0, 20000}; libusb_handle_events_timeout_completed(NULL, &tv, NULL); }
 }
 static void closeCard(int keep) {
@@ -630,6 +654,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--decode")) gDecode = 1;
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
         else if (!strcmp(argv[i], "--rows")) gRows = 1;
+        else if (!strcmp(argv[i], "--xfers") && i + 1 < argc) { gNx = atoi(argv[++i]); if (gNx < 1 || gNx > MAXXFER) { fprintf(stderr, "uvcraw: --xfers 1..%d\n", MAXXFER); return 2; } }
+        else if (!strcmp(argv[i], "--flog") && i + 1 < argc) { gFlog = fopen(argv[++i], "w"); if (!gFlog) { perror(argv[i]); return 1; } }
         else if (!strcmp(argv[i], "--serve")) { gServe = 1; keep = 1; }
         else if (!strcmp(argv[i], "--mono")) gMono = 1;
         else if (!strcmp(argv[i], "--card") && i + 1 < argc) card = argv[++i];
@@ -684,6 +710,7 @@ int main(int argc, char **argv) {
         if (gApipe) { pthread_create(&at, NULL, audWriter, NULL); hasAt = 1; }
     } else pthread_create(&wt, NULL, writer, NULL);
     if (startXfers()) return 1;
+    long long d0 = 0;
     double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0, nReopen = 0;
     while (!gStop) {
         struct timeval tv = {0, 100000};
@@ -720,13 +747,13 @@ int main(int argc, char **argv) {
             tw = t; bw = gBytes;
         }
         if (t - tl >= 5) {
-            fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s, repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
-                    t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), gDups, gDrop >> 20, gSkip >> 20, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
+            fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s (new %.2f/s: the source sends %s), repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
+                    t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), ((gFrames - f0) - (gDups - d0)) / (t - tl), "59.99: less = frames lost in the card", gDups, gDrop >> 20, gSkip >> 20, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
             if (gDecode)
                 fprintf(stderr, "uvcraw: decode: %.0f pieces/s, pictures out %lld (replaced unsent %lld, rows out %lld), lines %lld (not 773 long: %lld), fields %lld (odd: %lld), %s, sound %.0f samples/s%s\n",
                         (dPieces - p0) / (t - tl), gPicOut, gPicLost, gRowsOut, dLines, dBadLines, dFields, dBadFields, dInter ? "480i" : "240p",
                         dSnd / (t - t0), gAudLost ? " (sound dropped: nobody reading)" : "");
-            tl = t; b0 = gBytes; f0 = gFrames; p0 = dPieces;
+            tl = t; b0 = gBytes; f0 = gFrames; p0 = dPieces; d0 = gDups;
         }
     }
     if (H) stopXfers();
