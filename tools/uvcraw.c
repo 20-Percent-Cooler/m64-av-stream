@@ -23,6 +23,8 @@
  *                        makes a ModRetro M64 send its raw stream (restart the console after). Handing the card back
  *                        to macOS resets the chip, and with it the name: use --keep while working with the M64.
  *   --keep               on exit, keep the card from macOS's camera service (default: hand it back)
+ *   --rows               with --decode: each piece sends only the picture rows finished since the last one, as records
+ *                        "RW" u16 first-row u16 count u16 0 (little-endian) + count x 640 x rgb24 (stream.py --rawrows)
  *   --stamps             time each decoded piece from the USB arrival of its last byte to the picture going out,
  *                        and print the figures every 5 s (off by default: no clock reads in the data path, so it
  *                        can be compared on / off)
@@ -286,12 +288,35 @@ static void sound(int ya, int cb, int cr, int y1, short *L, short *R) {
 /* outputs: each on its own thread (opening a FIFO waits for its reader); the newest picture wins */
 static unsigned char gPub[240][640][3];
 static int gPubReady; static pthread_mutex_t gPubMu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t gPubCv = PTHREAD_COND_INITIALIZER;
-static long long gPicOut, gPicLost;
+static long long gPicOut, gPicLost, gRowsOut;
+static int gRows;                       /* --rows: only the rows finished since the last record */
+static unsigned char gDirty[240];       /* --rows: rows waiting to go out (pieces merge while the reader is busy) */
+static int wall(int fd, const void *p, size_t n) {
+    for (size_t o = 0; o < n;) { ssize_t w = write(fd, (const unsigned char *)p + o, n - o); if (w <= 0) return -1; o += w; }
+    return 0;
+}
 static void *picWriter(void *a) {
     (void)a;
     int fd = open(gPipe, O_WRONLY); if (fd < 0) { perror(gPipe); return NULL; }
-    static unsigned char loc[240][640][3];
-    for (;;) {
+    static unsigned char loc[240][640][3], dl[240];
+    if (gRows) for (;;) {
+        /* records: "RW", u16 first row, u16 row count, u16 0 (little-endian), then count x 640 x rgb24 */
+        pthread_mutex_lock(&gPubMu);
+        while (!gPubReady && !gStop) pthread_cond_wait(&gPubCv, &gPubMu);
+        if (gStop) { pthread_mutex_unlock(&gPubMu); break; }
+        memcpy(dl, gDirty, 240); memset(gDirty, 0, 240);
+        for (int y = 0; y < 240; y++) if (dl[y]) memcpy(loc[y], gPub[y], 640 * 3);
+        gPubReady = 0; pthread_mutex_unlock(&gPubMu);
+        for (int y = 0; y < 240;) {
+            if (!dl[y]) { y++; continue; }
+            int y1 = y; while (y1 < 240 && dl[y1]) y1++;
+            unsigned char h[8] = {'R', 'W', (unsigned char)y, (unsigned char)(y >> 8), (unsigned char)(y1 - y), (unsigned char)((y1 - y) >> 8), 0, 0};
+            if (wall(fd, h, 8) || wall(fd, loc[y], (size_t)(y1 - y) * 640 * 3)) { gStop = 1; close(fd); return NULL; }
+            gRowsOut += y1 - y; y = y1;
+        }
+        gPicOut++;
+    }
+    else for (;;) {
         pthread_mutex_lock(&gPubMu);
         while (!gPubReady && !gStop) pthread_cond_wait(&gPubCv, &gPubMu);
         if (gStop) { pthread_mutex_unlock(&gPubMu); break; }
@@ -391,6 +416,13 @@ static void *decoder(void *a) {
             inPiece = 0; dPieces++;
             pthread_mutex_lock(&gPubMu);
             if (gPubReady) gPicLost++;
+            if (gRows) {     /* rows finished since the last piece: the rest of the last field, then this one's */
+                static int pubRow; static long long pubFld = -1;
+                int to = dRow;   /* field row being written: rows before it are finished */
+                if (pubFld != dFields) { for (int r = pubRow; r < 258; r++) if (r >= 18) { memcpy(gPub[r - 18], gField[0][r][112], 640 * 3); gDirty[r - 18] = 1; } pubRow = 0; pubFld = dFields; }
+                for (int r = pubRow; r < to && r < 258; r++) if (r >= 18) { memcpy(gPub[r - 18], gField[0][r][112], 640 * 3); gDirty[r - 18] = 1; }
+                if (to > pubRow) pubRow = to;
+            } else
             for (int y = 0; y < 240; y++) memcpy(gPub[y], gField[0][18 + y][112], 640 * 3);
             gPubReady = 1; pthread_cond_signal(&gPubCv); pthread_mutex_unlock(&gPubMu);
             if (gStamps) {
@@ -481,6 +513,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--keep")) keep = 1;
         else if (!strcmp(argv[i], "--decode")) gDecode = 1;
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
+        else if (!strcmp(argv[i], "--rows")) gRows = 1;
         else if (!strcmp(argv[i], "--mono")) gMono = 1;
         else if (!strcmp(argv[i], "--card") && i + 1 < argc) card = argv[++i];
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
@@ -604,8 +637,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s, repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
                     t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), gDups, gDrop >> 20, gSkip >> 20, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
             if (gDecode)
-                fprintf(stderr, "uvcraw: decode: %.0f pieces/s, pictures out %lld (replaced unsent %lld), lines %lld (not 773 long: %lld), fields %lld (odd: %lld), %s, sound %.0f samples/s%s\n",
-                        (dPieces - p0) / (t - tl), gPicOut, gPicLost, dLines, dBadLines, dFields, dBadFields, dInter ? "480i" : "240p",
+                fprintf(stderr, "uvcraw: decode: %.0f pieces/s, pictures out %lld (replaced unsent %lld, rows out %lld), lines %lld (not 773 long: %lld), fields %lld (odd: %lld), %s, sound %.0f samples/s%s\n",
+                        (dPieces - p0) / (t - tl), gPicOut, gPicLost, gRowsOut, dLines, dBadLines, dFields, dBadFields, dInter ? "480i" : "240p",
                         dSnd / (t - t0), gAudLost ? " (sound dropped: nobody reading)" : "");
             tl = t; b0 = gBytes; f0 = gFrames; p0 = dPieces;
         }
