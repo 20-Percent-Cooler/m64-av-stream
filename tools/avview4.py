@@ -19,6 +19,7 @@ ap.add_argument('--mono',action='store_true',help='play the right channel in bot
 ap.add_argument('--swap',action='store_true',help='480i: swap which field goes on the upper rows')
 ap.add_argument('--full',action='store_true',help='show the whole 773-sample line (sync and blanking included)')
 ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
+ap.add_argument('--apipe',metavar='PATH',help='write the decoded sound (s16le stereo, at the stream\'s own rate) to PATH, e.g. a FIFO a streamer reads; opened and written from its own thread, dropped if nobody reads it')
 ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded picture (640x240 rgb24: samples 112-751 of field lines 18-257) to PATH, e.g. a FIFO read by a streamer; --mute and no window if PATH is given with --nowin')
 ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (./uvcraw, not the camera framework) and decode in pieces of 1/K of an HDMI frame: with --pipe a picture goes out after every piece (rows as they arrive)')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
@@ -54,6 +55,16 @@ if live:
     grab=subprocess.Popen([HERE+'/uvcraw','-f','2','-r','1'] if A.raw else [HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<20 if A.raw else 1<<24); src=grab.stdout   # buffered: read(n) waits for all n bytes
     ff=['/opt/homebrew/bin/ffplay','-hide_banner','-loglevel','error','-fflags','nobuffer','-flags','low_delay','-probesize','32','-analyzeduration','0']
     pipef=open(A.pipe,'wb',buffering=0) if A.pipe else None
+    apq=None
+    if A.apipe:     # its own thread: opening a FIFO waits for the reader, and the reader may open it only after it has had pictures
+        import threading as _th, queue as _q
+        apq=_q.Queue(maxsize=64)
+        def _aw():
+            f=open(A.apipe,'wb',buffering=0)
+            while True:
+                try: f.write(apq.get())
+                except BrokenPipeError: return
+        _th.Thread(target=_aw,daemon=True).start()
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title','M64 AV stream (sync-locked): picture + sound (R green, L orange)'],stdin=subprocess.PIPE,bufsize=0)
     aud=None if A.mute else subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar',str(FS),'-ch_layout','stereo','-i','-','-ar','48000','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
@@ -123,6 +134,9 @@ while True:
             with alock:
                 abuf.append(pcm.tobytes()); alen[0]+=len(pcm)
         if A.wav: wavs.append(pcm)
+        if live and apq is not None:
+            try: apq.put_nowait(pcm.tobytes())
+            except Exception: pass     # nobody reading (yet): drop
     # ---- picture, placed by the sync flags
     pm=kind==0; lv=y1[pm].astype(np.int16); m=len(lv)
     if m:
@@ -159,7 +173,7 @@ while True:
         except BrokenPipeError: break
         n+=1; now=time.time()
         if now-tl>=5:
-            print('%.0f s: %d pieces (%.0f a second), 240p, lines %d (not 773 long: %d), fields %d (odd length: %d)'%(now-t0,n,n/(now-t0),nlines,badlines,nfields,badfields),flush=True); tl=now
+            print('%.0f s: %d pieces (%.0f a second), 240p, lines %d (not 773 long: %d), fields %d (odd length: %d), sound %.0f samples/s'%(now-t0,n,n/(now-t0),nlines,badlines,nfields,badfields,na/(now-t0)),flush=True); tl=now
         continue
     # ---- compose: weave the two fields (480i) or show each line twice (240p)
     if inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
