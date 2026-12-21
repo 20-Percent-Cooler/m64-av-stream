@@ -20,8 +20,10 @@ ap.add_argument('--swap',action='store_true',help='480i: swap which field goes o
 ap.add_argument('--full',action='store_true',help='show the whole 773-sample line (sync and blanking included)')
 ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
 ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded picture (640x240 rgb24: samples 112-751 of field lines 18-257) to PATH, e.g. a FIFO read by a streamer; --mute and no window if PATH is given with --nowin')
+ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (./uvcraw, not the camera framework) and decode in pieces of 1/K of an HDMI frame: with --pipe a picture goes out after every piece (rows as they arrive)')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 A=ap.parse_args()
+ap2=None
 if A.flags: A.full=True
 # --flags colours. In the converting mode the flags byte arrives only as pixel B's level, which separates these groups:
 FLAGCOL={'hblank':(70,70,70),      # level 38 outside the 640 visible samples: flags 04 (horizontal blanking)
@@ -49,7 +51,7 @@ if live:
             except OSError: pass
         c.close()
     setcard(0x00,0x04); atexit.register(setcard,0x02,0x00); signal.signal(signal.SIGTERM,lambda *a: sys.exit(0))
-    grab=subprocess.Popen([HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<24); src=grab.stdout
+    grab=subprocess.Popen([HERE+'/uvcraw','-f','2','-r','1'] if A.raw else [HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<20 if A.raw else 1<<24); src=grab.stdout   # buffered: read(n) waits for all n bytes
     ff=['/opt/homebrew/bin/ffplay','-hide_banner','-loglevel','error','-fflags','nobuffer','-flags','low_delay','-probesize','32','-analyzeduration','0']
     pipef=open(A.pipe,'wb',buffering=0) if A.pipe else None
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
@@ -100,10 +102,11 @@ prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
 R=L_=np.zeros(1,np.int16)
 while True:
-    b=src.read(FB)
-    if len(b)<FB: break
-    crc=zlib.crc32(b)
-    if crc==lastcrc: ndup+=1; continue          # the capture repeats a frame a few times a second: skip (would double sound)
+    RD=FB//A.raw if A.raw else FB
+    b=src.read(RD)
+    if len(b)<RD: break
+    crc=0 if A.raw else zlib.crc32(b)
+    if crc==lastcrc and not A.raw: ndup+=1; continue          # the capture repeats a frame a few times a second: skip (would double sound)
     lastcrc=crc
     g=np.frombuffer(b,np.uint8); Y1=g[2::4]
     e=np.nonzero(Y1>=30)[0]; y1=Y1[e]
@@ -151,6 +154,13 @@ while True:
             rgb[lv==46]=FLAGCOL['vsync']; rgb[(lv==47)|(lv==48)]=FLAGCOL['hsync']; rgb[lv==49]=FLAGCOL['vhsync']
         flat[ix]=rgb
         prevL=int(lv[-1]); col0=int(col[-1])+1
+    if A.raw and A.nowin and pipef and not inter:      # rows as they arrive: the picture after every piece, nothing else
+        try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
+        except BrokenPipeError: break
+        n+=1; now=time.time()
+        if now-tl>=5:
+            print('%.0f s: %d pieces (%.0f a second), 240p, lines %d (not 773 long: %d), fields %d (odd length: %d)'%(now-t0,n,n/(now-t0),nlines,badlines,nfields,badfields),flush=True); tl=now
+        continue
     # ---- compose: weave the two fields (480i) or show each line twice (240p)
     if inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
     else: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[0][:,X0:X1]
