@@ -9,10 +9,11 @@ Lock: a line starts where the flag level rises from < 45 to >= 47 (horizontal sy
 at the first line whose sync start has level 49 (vertical sync). Fields of 263 and 262 lines in turn = 480i (woven into 526
 rows); always 263 = 240p (each line shown twice). Nothing depends on the frame header or on a fixed frame length, so a lost
 or repeated capture frame disturbs at most the field it falls in.
-Sound: the four sound bytes come through the conversion only approximately; each sample is rebuilt from a coarse value and
-a low byte with a continuity rule. Fine for listening, not bit exact (avview2.py in tag mode gives exact bytes).
+Sound: the four sound bytes come through the conversion only approximately. Live, soundlive.c (if built) works out most of them again
+from the samples around them; without it, and with --file, sounddec.py's quicker guess is used, which has static. Not bit exact
+(avview2.py in tag mode gives exact bytes).
 usage: avview4.py [--file conv-grab.raw] [--png out.png] [--snap live.png] [--wav out.wav] [--mute] [--swap] [--full]"""
-import sys,os,subprocess,argparse,time,zlib,atexit,signal,numpy as np
+import sys,os,subprocess,argparse,time,zlib,atexit,signal,queue,numpy as np
 ap=argparse.ArgumentParser()
 ap.add_argument('--file'); ap.add_argument('--png'); ap.add_argument('--snap'); ap.add_argument('--snapevery',type=float,default=5,metavar='SEC'); ap.add_argument('--wav'); ap.add_argument('--mute',action='store_true')
 ap.add_argument('--mono',action='store_true',help='play the right channel in both ears (the left is approximate in this card mode and crackles)')
@@ -24,6 +25,7 @@ ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded pict
 ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (uvcraw, not the camera framework: less delay) and decode in pieces of 1/K of an HDMI frame: the window (or with --pipe the picture) is brought up to date after every piece. See --usb')
 ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that is already running (as root, which macOS wants for taking the card): sudo uvcraw --serve --card conv --backlog 64 --pack -k 2 -f 2 -r 1 -o DIR/data --ctl DIR/ctl, both FIFOs. It stays up between viewers; echo quit > DIR/ctl ends it')
 ap.add_argument('--recdir',metavar='DIR',help='with --usb / --raw: signal USR1 starts and stops a recording of the stream as it arrives (picture and sound, about 50 MB/s, 15 minutes at most) in DIR; m64rec.py makes a video of it. No hand-over checks meanwhile')
+ap.add_argument('--crt',action='store_true',help='start with the CRT look (needs viewwin built; the window\'s menu Picture, command-1 / command-2, switches it at any time). Only the window: snapshots, --pipe and recordings stay unfiltered')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
@@ -128,7 +130,12 @@ if live:
         _th.Thread(target=_aw,daemon=True).start()
     WIN=HERE+'/viewwin'      # own window (viewwin.swift), if built: ffplay pauses or quits on a key press
     TITLE='M64 AV stream (sync-locked): picture + sound (R green, L orange)'
-    vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE],stdin=subprocess.PIPE,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
+    # The window can filter the game's picture (samples 112-751 of field lines 18-257) if it knows after each picture what it is: 0 not the game, 1 240p, 2 480i.
+    import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB)]       # the sound repair (soundlive.c), if built
+    TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
+    if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
+    WOPT=(['tagged','area=%d,36,640,480'%(112-X0)]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB else []))) if TAG else []
+    vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
     def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
     aud=None if A.mute else player()
@@ -141,7 +148,7 @@ if live:
         im=Image.new('RGB',(W,H+STRIP),(0,0,60)); d=ImageDraw.Draw(im)
         for y,z,t in ((H//2-40,40,'NO N64 SIGNAL'),(H//2+15,20,'waiting for the console, setting the card up again')):
             f=ImageFont.load_default(size=z); d.text(((W-d.textlength(t,font=f))/2,y),t,font=f,fill=(255,255,255))
-        return im.tobytes()
+        return im.tobytes()+(b'\0' if TAG else b'')
     def watch():
         pic=notice(); again_at=0
         while vid.poll() is None:
@@ -170,7 +177,18 @@ if live:
         Image.fromarray(a).resize((W*3//2,(H+STRIP)*3//2),Image.NEAREST).save(A.snap+'.part','PNG',compress_level=1); os.replace(A.snap+'.part',A.snap)
     # The sound player gets a steady 48,000 samples a second from its own thread (silence when the stream has none
     # ready, at most 0.4 s queued): fed straight from the frame loop it went silent after a few seconds.
-    alock=threading.Lock()
+    alock=threading.Lock(); ears=np.ones(2,np.float32); gain=np.ones(2,np.float32)      # ears: left and right on (1) or off (0), from the window's menu Sound; gain: what plays now
+    def listen():
+        for l in vid.stdout:
+            f=l.split()
+            if len(f)<3 or f[0]!=b'sound': continue
+            ears[:]=[f[1]==b'1',f[2]==b'1']; repair[0]=f[3:]==[b'1']; print('%.1f s: sound: left %s, right %s, repair %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,repair[0]))),file=sys.stderr,flush=True)
+    if vid.stdout: threading.Thread(target=listen,daemon=True).start()
+    def eared(o):      # over 5 ms, so that it doesn't click
+        want=ears.copy()
+        if (gain==1).all() and (want==1).all(): return o
+        g=gain+(want-gain)*np.minimum(np.arange(1,len(o)+1)/240,1)[:,None].astype(np.float32); gain[:]=g[-1]
+        return np.rint(o*g).astype('<i2')
     def feeder():
         global aud
         t0=t00=tlate=time.time(); sent=late=0
@@ -183,12 +201,39 @@ if live:
                 print('%.1f s: sound player too slow: started again'%(time.time()-t00),file=sys.stderr,flush=True)
                 aud.kill(); aud=player(); late=0; tlate=t0=time.time(); sent=0; continue
             with alock: o=RES.pull(due,METER.rate)
+            o=eared(o)
             try: aud.stdin.write(o.tobytes())
             except (BrokenPipeError,ValueError): return
             sent+=due
     if aud: threading.Thread(target=feeder,daemon=True).start()
+    # Sound gets its own thread: repaired (soundlive.c, about 1 ms for 8 ms of sound, up to 448 samples later) or as sounddec.py makes it.
+    # In: the sound entries of a piece, or None for a piece without any.
+    sndq=queue.Queue(maxsize=100)
+    def sounder():
+        global R,L_,lvn,lvl,lvr
+        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; none=0; fixing=False
+        while True:
+            q=sndq.get()
+            if q is None:
+                none+=1
+                if none!=3 or not fixing: continue                          # the sound has stopped: give out what is held back
+                pcm=F.push(np.zeros((0,4),np.uint8),True)
+            else:
+                none=0; old=np.zeros((0,2),np.int16)
+                if fixing and not repair[0]: old=F.push(np.zeros((0,4),np.uint8),True)
+                fixing=repair[0]
+                pcm=F.push(q) if fixing else np.concatenate((old,np.stack(DEC.decode(q[:,0],q[:,1],q[:,3],q[:,2]),1).astype(np.int16)))
+            if not len(pcm): continue
+            if A.mono: pcm=pcm[:,[1,1]]
+            L_=(pcm[:,0]>>8); R=(pcm[:,1]>>8); f=pcm.astype(np.float64)**2; lvn+=len(f); lvl+=float(f[:,0].sum()); lvr+=float(f[:,1].sum())
+            if aud:
+                with alock: RES.push(pcm,METER.rate)
+            if A.wav: wavs.append(pcm)
+            if apq is not None:
+                try: apq.put_nowait(pcm.tobytes())
+                except Exception: pass     # nobody reading (yet): drop
+    threading.Thread(target=sounder,daemon=True).start()
     # --recdir: the pieces go to the file from their own thread, so a slow disk does not hold up the picture
-    import queue
     recq=queue.Queue(); rec=[None,0.0]                                      # rec: file name while recording, since when
     def rectoggle(*a):
         if rec[0]: rec[0]=None; recq.put(None)
@@ -294,17 +339,15 @@ while True:
             hshown=key; print('%.1f s: header: A0 mark %s, A1 mark %s, last entry R %d G %d B %d, others %s, levels %s'%(time.time()-t0,'on' if lvl6[0]>110 else 'off','on' if lvl6[1]>110 else 'off',*a[5],'0' if abs(a[:5]).max()<=2 else a[:5].tolist(),lvl6),file=sys.stderr,flush=True)
     # ---- sound
     am=kind==1
-    if am.any():
+    if live:
+        if am.any(): na+=int(am.sum())
+        try: sndq.put_nowait(np.stack((ya[am],cb[am],y1[am],cr[am]),1).astype(np.uint8) if am.any() else None)
+        except queue.Full: pass
+    elif am.any():
         Ls,Rs=DEC.decode(ya[am],cb[am],cr[am],y1[am])      # sounddec.py: left, right as 16-bit samples
         R=(Rs>>8).astype(np.int16); L_=(Ls>>8).astype(np.int16); na+=len(R)
         pcm=np.empty((len(R),2),'<i2'); pcm[:,0]=Rs if A.mono else Ls; pcm[:,1]=Rs; lvn+=len(Rs); lvl+=float((Ls.astype(np.float64)**2).sum()); lvr+=float((Rs.astype(np.float64)**2).sum())
-        if aud:
-            with alock:
-                RES.push(pcm,METER.rate)
         if A.wav: wavs.append(pcm)
-        if live and apq is not None:
-            try: apq.put_nowait(pcm.tobytes())
-            except Exception: pass     # nobody reading (yet): drop
     # ---- picture, placed by the sync flags
     pm=kind==0; lv=y1[pm].astype(np.int16); m=len(lv)
     if METER.add(m,int(am.sum())): print('sound rate: %.0f samples/s'%METER.rate,file=sys.stderr,flush=True)
@@ -380,7 +423,7 @@ while True:
             try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
             except BrokenPipeError: break
         if not lost[0]:
-            newest[0]=out.tobytes(); fresh.set()
+            newest[0]=out.tobytes()+((b'\2' if inter else b'\1') if TAG else b''); fresh.set()
             if gone[0]: print('%.1f s: stopped: the window was closed (exit code %s)'%(time.time()-t0,vid.poll()),file=sys.stderr,flush=True); break
         now=time.time()
         if tw: gapmax=max(gapmax,now-tw)

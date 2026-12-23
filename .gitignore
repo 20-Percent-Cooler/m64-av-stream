@@ -8,3 +8,4 @@ __pycache__/
 *.png
 !docs/img/*.png
 tools/viewwin
+tools/soundlive.dylib
