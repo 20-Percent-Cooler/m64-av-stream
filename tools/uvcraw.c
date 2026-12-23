@@ -25,12 +25,16 @@
  *   --name TEXT          set the EDID monitor name the card serves (chip memory, as cardname.py): "MR AV Adapter"
  *                        makes a ModRetro M64 send its raw stream (restart the console after). Handing the card back
  *                        to macOS resets the chip, and with it the name: use --keep while working with the M64.
- *   --serve              with --decode: keep running for one reader after another (a FIFO's reader going away is not the
+ *   --serve              with --decode, or raw with -o FIFO: keep running for one reader after another (a FIFO's reader going away is not the
  *                        end: the next one gets a whole picture first), keep the card (--keep), and open the card
  *                        again when it re-connects (taking it from macOS makes it re-connect once, which also makes
  *                        the HDMI source re-connect). Stops on Ctrl-C / SIGTERM.
  *   --xfers N            transfers waiting for the card (default 96, about 6 ms of stream): too few, and a moment's delay
  *                        on the Mac makes the card drop whole frames (16: about 1 a second)
+ *   --ctl FIFO           take commands from FIFO, one a line, while running: "exact" (0xF030=04 0xF039=00: header bytes
+ *                        exact, no picture for --decode), "conv" (back), "setup" (all of --card's settings again), "quit".
+ *                        "-" = standard input, whose end also ends the program
+ *   --backlog MB         raw mode: how much may wait for a slow reader before it is skipped (default 2)
  *   --keep               on exit, keep the card from macOS's camera service (default: hand it back)
  *   --rows               with --decode: each piece sends only the picture rows finished since the last one, as records
  *                        "RW" u16 first-row u16 count u16 0 (little-endian) + count x 640 x rgb24 (stream.py --rawrows)
@@ -41,7 +45,7 @@
  *
  * The card sends a few frames twice a second; those are dropped (the first 64 KB of each frame are compared with
  * the last frame's). USB is never held up by a slow reader: payloads go into a ring buffer; more than 2 MB
- * waiting (about 8 ms of stream) is skipped.
+ * waiting (about 8 ms of stream; --backlog) is skipped.
  *
  * macOS: the camera service (UVCAssistant) holds the card's video interfaces; libusb can take the card over from
  * it only as root (sudo). After a run it gets the card back (unless --keep).
@@ -72,6 +76,8 @@ static FILE *gOut;
 static volatile int gStop;
 static long long gBytes, gFrames, gErrHdr, gXfers, gXmin = 1LL << 40, gXmax;
 static int gLastFid = -1;
+static size_t gLag = 2u << 20;     /* --backlog */
+static volatile int gCmd;           /* --ctl: 1 exact, 2 conv, 3 setup; done by the main loop */
 static long long gLimit = -1;
 
 static void onsig(int s) { (void)s; gStop = 1; }
@@ -213,18 +219,43 @@ static void data(const unsigned char *p, size_t n) {
     if (n && !gDropFrame) put(p, n);
 }
 
-/* raw mode consumer: the ring to stdout / the file */
+/* --ctl: the commands on standard input */
+static void *control(void *a) {
+    char l[64]; FILE *f = a;
+    while (fgets(l, sizeof l, f)) {
+        if (!strncmp(l, "quit", 4)) break;
+        int c = !strncmp(l, "exact", 5) ? 1 : !strncmp(l, "conv", 4) ? 2 : !strncmp(l, "setup", 5) ? 3 : 0;
+        if (!c) { fprintf(stderr, "uvcraw: --ctl: unknown command: %s", l); continue; }
+        while (gCmd && !gStop) usleep(200);
+        gCmd = c;
+    }
+    gStop = 1; return NULL;
+}
+
+/* raw mode consumer: the ring to stdout / the file; with --serve a FIFO, one reader after another */
+static const char *gOutPath;
 static void *writer(void *a) {
     (void)a;
     for (;;) {
+        if (!gOut) {      /* --serve: wait for a reader without blocking, so that the program can still stop */
+            int fd;
+            while ((fd = open(gOutPath, O_WRONLY | O_NONBLOCK)) < 0) { if (gStop) return NULL; usleep(20000); }
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+            gOut = fdopen(fd, "wb"); gRd = gWr;     /* start with what arrives now */
+            fprintf(stderr, "uvcraw: a reader is connected\n");
+        }
         pthread_mutex_lock(&gMu);
         while (gWr == gRd && !gStop) pthread_cond_wait(&gCv, &gMu);
         unsigned long long w = gWr; pthread_mutex_unlock(&gMu);
         if (w == gRd && gStop) return NULL;
-        if (w - gRd > LAG) { gSkip += w - gRd; gRd = w; continue; }
+        if (w - gRd > gLag) { gSkip += w - gRd; gRd = w; continue; }
         size_t o = (size_t)(gRd % RING), k = (size_t)(w - gRd); if (k > RING - o) k = RING - o;
-        if (fwrite(gRing + o, 1, k, gOut) != k) { gStop = 1; return NULL; }
-        fflush(gOut); gRd += k;
+        if (fwrite(gRing + o, 1, k, gOut) != k || fflush(gOut)) {
+            if (!gOutPath) { gStop = 1; return NULL; }
+            fclose(gOut); gOut = NULL; gCmd = 2;     /* the reader has gone: back to conv, wait for the next one */
+            fprintf(stderr, "uvcraw: the reader has gone\n"); continue;
+        }
+        gRd += k;
     }
 }
 
@@ -658,7 +689,7 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
-    int info = 0, fmt = 0, frm = 0, keep = 0; const char *out = NULL, *card = NULL, *name = NULL, *from = NULL;
+    int info = 0, fmt = 0, frm = 0, keep = 0; const char *ctl = NULL; const char *out = NULL, *card = NULL, *name = NULL, *from = NULL;
     char lutPath[1024], convPath[1024];
     { const char *s = strrchr(argv[0], '/'); int d = s ? (int)(s - argv[0]) : 1;
       snprintf(lutPath, sizeof lutPath, "%.*s/convlut.npy", d, s ? argv[0] : ".");
@@ -667,6 +698,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--info")) info = 1;
         else if (!strcmp(argv[i], "--mark")) gMark = 1;
         else if (!strcmp(argv[i], "--keep")) keep = 1;
+        else if (!strcmp(argv[i], "--ctl") && i + 1 < argc) ctl = argv[++i];
+        else if (!strcmp(argv[i], "--backlog") && i + 1 < argc) { int m = atoi(argv[++i]); if (m < 1 || m > 48) { fprintf(stderr, "uvcraw: --backlog 1..48\n"); return 2; } gLag = (size_t)m << 20; }
         else if (!strcmp(argv[i], "--decode")) gDecode = 1;
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
         else if (!strcmp(argv[i], "--rows")) gRows = 1;
@@ -714,7 +747,8 @@ int main(int argc, char **argv) {
                 gFrames, gDups, t, gFrames / t, dPieces, dLines, dBadLines, dFields, dBadFields, dInter ? "480i" : "240p", (long long)dSnd);
         return 0;
     }
-    if (!gDecode) { gOut = out ? fopen(out, "wb") : stdout; if (!gOut) { perror(out); return 1; } }
+    if (!gDecode && gServe && out) gOutPath = out;     /* opened by the writer when somebody reads it */
+    else if (!gDecode) { gOut = out ? fopen(out, "wb") : stdout; if (!gOut) { perror(out); return 1; } }
     if (libusb_init(NULL)) { fprintf(stderr, "uvcraw: libusb_init failed\n"); return 1; }
     if (info) return openCard(1, fmt, frm, NULL, NULL) == 2 ? 0 : 1;
     if (openCard(0, fmt, frm, name, card)) return 1;
@@ -727,12 +761,21 @@ int main(int argc, char **argv) {
         if (gApipe) { pthread_create(&at, NULL, audWriter, NULL); hasAt = 1; }
     } else pthread_create(&wt, NULL, writer, NULL);
     if (startXfers()) return 1;
+    if (ctl) {     /* opened for reading and writing: a FIFO then has no end when a sender closes it */
+        FILE *cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; }
+        pthread_t ct; pthread_create(&ct, NULL, control, cf); pthread_detach(ct);
+    }
     long long d0 = 0;
     double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0, nReopen = 0;
     while (!gStop) {
         struct timeval tv = {0, 100000};
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
         double t = now();
+        if (gCmd) {
+            if (gCmd == 3) { if (card) setCard(card); }
+            else if (card && !strcmp(card, "conv")) { cardWrite(0xF039, gCmd == 1 ? 0x00 : 0x04); cardWrite(0xF030, gCmd == 1 ? 0x04 : 0x00); }
+            gCmd = 0;
+        }
         /* recovery: the card resets (a sudo takeover re-enumerates it) and the HDMI source re-connects, which stops
          * the stream and puts the card's picture processing back: checked once a second */
         if (t - tw >= 1) {
@@ -745,7 +788,7 @@ int main(int argc, char **argv) {
                 stopXfers(); closeCard(1); nReopen++;
                 while (!gStop) {      /* it comes back as a new device: wait for it, take it, set it up */
                     { struct timeval tv = {1, 0}; select(0, NULL, NULL, NULL, &tv); }
-                    if (!openCard(0, fmt, frm, NULL, card) && !startXfers()) break;
+                    if (!openCard(0, fmt, frm, name, card) && !startXfers()) break;
                     if (H) { stopXfers(); closeCard(1); }
                 }
                 tData = tw = now(); bw = gBytes; continue;

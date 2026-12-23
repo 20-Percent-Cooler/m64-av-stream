@@ -21,11 +21,13 @@ ap.add_argument('--full',action='store_true',help='show the whole 773-sample lin
 ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
 ap.add_argument('--apipe',metavar='PATH',help='write the decoded sound (s16le stereo, at the stream\'s own rate) to PATH, e.g. a FIFO a streamer reads; opened and written from its own thread, dropped if nobody reads it')
 ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded picture (640x240 rgb24: samples 112-751 of field lines 18-257) to PATH, e.g. a FIFO read by a streamer; --mute and no window if PATH is given with --nowin')
-ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (./uvcraw, not the camera framework) and decode in pieces of 1/K of an HDMI frame: with --pipe a picture goes out after every piece (rows as they arrive)')
+ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (uvcraw, not the camera framework: less delay) and decode in pieces of 1/K of an HDMI frame: the window (or with --pipe the picture) is brought up to date after every piece. See --usb')
+ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that is already running (as root, which macOS wants for taking the card): sudo uvcraw --serve --card conv --backlog 12 -f 2 -r 1 -o DIR/data --ctl DIR/ctl, both FIFOs. It stays up between viewers; echo quit > DIR/ctl ends it')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
 A=ap.parse_args()
+if A.usb and not A.raw: A.raw=2
 ap2=None
 if A.flags: A.full=True
 # --flags colours. In the converting mode the flags byte arrives only as pixel B's level, which separates these groups:
@@ -54,12 +56,16 @@ live=not A.file
 if live:
     sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import cardctl
     def setcard(f030,f039):
+        if A.raw: tell('setup'); return                                 # uvcraw holds the card: it writes the registers
         c=cardctl.Card()
         # the whole pass-through setup (as rawmode.py on), then the input select and conversion: a console restart undoes it
         for a,v in ((0xF6B0,0x00),(0xF6BE,0x11),(0xF6BF,0x11),(0xF65C,0x10),(0xF65E,0x10),(0xF600,0x80),(0xF030,f030),(0xF039,f039)):
             try: c.wr(a,v)
             except OSError: pass
         c.close()
+    def tell(cmd):
+        try: grab.stdin.write((cmd+'\n').encode()); grab.stdin.flush()
+        except (OSError,ValueError): pass                                # uvcraw has gone: the frame loop says so
     import threading
     clock_=threading.Lock()
     def resetup():     # from the helper threads: one at a time, and a card that is not there is no reason to stop
@@ -71,17 +77,19 @@ if live:
     # The frame loop holds the last picture meanwhile. peek[0]: 0 no, 1 exact mode asked for, 2 going back; hand[0]: None = not known.
     peek=[0]; hand=[None]; seen=threading.Event(); four=[0.0,0.0,False,None];     # four: held since, last seen, checked during this hold, state before it
     due=[time.time()+4.5]; tries=[0]
+    def switch(f030,f039):
+        if A.raw: tell("exact" if f030 else "conv"); return
+        c=cardctl.Card()
+        try:
+            for a,v in ((0xF039,f039),(0xF030,f030)):
+                try: c.wr(a,v)
+                except OSError: pass
+        finally: c.close()
     def look():
         t=time.time(); old=hand[0]; seen.clear(); peek[0]=1
         with clock_:
             for f030,f039 in ((0x04,0x00),(0x00,0x04)):
-                try:
-                    c=cardctl.Card()
-                    try:
-                        for a,v in ((0xF039,f039),(0xF030,f030)):
-                            try: c.wr(a,v)
-                            except OSError: pass
-                    finally: c.close()
+                try: switch(f030,f039)
                 except Exception as x: print('hand-over check: %s'%x,file=sys.stderr,flush=True)
                 if f030: ok=seen.wait(0.5); peek[0]=2; tb=time.time()
         while peek[0] and time.time()-tb<0.7: time.sleep(0.01)
@@ -91,8 +99,16 @@ if live:
             hand[0]=None; tries[0]+=1
             if tries[0]<3: due[0]=time.time()+3
             else: tries[0]=0
-    setcard(0x00,0x04); atexit.register(setcard,0x02,0x00); signal.signal(signal.SIGTERM,lambda *a: sys.exit(0))
-    grab=subprocess.Popen([HERE+'/uvcraw','-f','2','-r','1'] if A.raw else [HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<20 if A.raw else 1<<24); src=grab.stdout   # buffered: read(n) waits for all n bytes
+    if not A.raw: setcard(0x00,0x04); atexit.register(setcard,0x02,0x00)
+    signal.signal(signal.SIGTERM,lambda *a: sys.exit(0))
+    class Server:                                                            # --usb: the running uvcraw, used like a child process
+        def __init__(s,d):
+            try: s.stdin=os.fdopen(os.open(d+'/ctl',os.O_WRONLY|os.O_NONBLOCK),'wb')
+            except OSError as x: sys.exit('no uvcraw is reading %s/ctl (%s): start it first, see --usb in --help'%(d,x.strerror))
+            s.stdout=open(d+'/data','rb',buffering=1<<20)
+        def poll(s): return None
+        def terminate(s): tell('conv')
+    grab=Server(A.usb) if A.usb else subprocess.Popen([HERE+'/uvcraw','--serve','--ctl','-','--card','conv','--backlog','12','-f','2','-r','1'] if A.raw else [HERE+'/rawgrab','-','0'],stdin=subprocess.PIPE if A.raw else None,stdout=subprocess.PIPE,bufsize=1<<20 if A.raw else 1<<24); src=grab.stdout   # buffered: read(n) waits for all n bytes
     import threading as _t0
     def again():      # opening the card's video can switch its sharpening back on (0xF6B0; seen after a replug): set it up again once video runs
         for w in (1.0,2.0): time.sleep(w); resetup()
@@ -136,6 +152,17 @@ if live:
                 try: vid.stdin.write(pic)
                 except (BrokenPipeError,ValueError): return
             if now>=again_at: print('%.1f s: card set up again'%(now-t0),file=sys.stderr,flush=True); resetup(); again_at=time.time()+1.5
+    # The window gets its pictures from its own thread, always the newest one: a window that is slow to take a picture must not
+    # hold up the reading (the data waiting behind it would be lag).
+    newest=[None]; fresh=threading.Event(); gone=[False]
+    def shower():
+        while True:
+            fresh.wait(); fresh.clear(); p=newest[0]
+            if lost[0]: continue
+            with vlock:
+                try: vid.stdin.write(p)
+                except (BrokenPipeError,ValueError): gone[0]=True; return
+    threading.Thread(target=shower,daemon=True).start()
     def snapper(a):    # its own thread: saving a picture must not hold up the next one
         from PIL import Image
         Image.fromarray(a).resize((W*3//2,(H+STRIP)*3//2),Image.NEAREST).save(A.snap+'.part','PNG',compress_level=1); os.replace(A.snap+'.part',A.snap)
@@ -172,29 +199,33 @@ VBL=np.zeros(2*NL+1,bool)                                                  # --f
 # lock state carried from one captured frame to the next
 prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
-R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=0.0
-if live: threading.Thread(target=watch,daemon=True).start()
+R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=idle=0.0
+if live:
+    threading.Thread(target=watch,daemon=True).start()
+    try:                                                                    # macOS: this thread before background work (0x21 = user interactive)
+        import ctypes; ctypes.CDLL(None).pthread_set_qos_class_self_np(0x21,0)
+    except (OSError,AttributeError): pass
 while True:
     RD=FB//A.raw if A.raw else FB
-    b=src.read(RD)
+    tq=time.time(); b=src.read(RD); idle+=time.time()-tq
     if len(b)<RD:
         if live: print('%.1f s: stopped: the grabber sent no more pictures (exit code %s)'%(time.time()-t0,grab.poll()),file=sys.stderr,flush=True)
         break
-    tr=time.time()
+    tr=time.time(); tc=time.thread_time()
     crc=0 if A.raw else zlib.crc32(b)
     if crc==lastcrc and not A.raw: ndup+=1; continue          # the capture repeats a frame a few times a second: skip (would double sound)
     lastcrc=crc
     g=np.frombuffer(b,np.uint8); Y1=g[2::4]
-    if live and not A.raw:
+    if live:
         now=time.time()
         if peek[0]:
             alive[0]=max(alive[0],now)                                  # held on purpose: not a lost signal
             if peek[0]==1 and not seen.is_set():
                 x=g.reshape(-1,4)
-                for i in np.nonzero((x[:-5,2]==0x80)&(x[5:,0]==0x0C)&(x[5:,1]==0x16))[0]:      # A0 ... A8 = 0C 16 00 04
+                for i in np.nonzero((x[5:,0]==0x0C)&(x[5:,1]==0x16)&(x[5:,2]==0)&(x[5:,3]==4))[0]:      # A0 ... A8 = 0C 16 00 04; any port may be empty
                     k=x[i:i+6]
-                    if k[5,2]==0 and k[5,3]==4 and not k[:4,:2].any() and not (k[:4,2]&0x7F).any() and not k[4,[0,2,3]].any() and k[4,1]<2: hand[0]=bool(k[4,1]); seen.set(); break
-            if peek[0]==2 and int((Y1>=30).sum())>150000: peek[0]=0      # converted pictures are back
+                    if not k[:4,:2].any() and not (k[:4,2]&0x7F).any() and not k[4,[0,2,3]].any() and k[4,1]<2: hand[0]=bool(k[4,1]); seen.set(); break
+            if peek[0]==2 and int((Y1>=30).sum())>150000//(A.raw or 1): peek[0]=0      # converted pictures are back
             else: continue
         elif due[0] and now>=due[0] and not lost[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
     e=np.nonzero(Y1>=30)[0]; y1=Y1[e]
@@ -285,11 +316,11 @@ while True:
     for ch,(c0,colr) in ((R,(SND//4,(90,255,90))),(L_,(3*SND//4,(255,170,60)))):
         xx=np.arange(W); v=ch[(xx*len(ch)//W)]; y=np.clip(c0-(v*(SND//4-1))//128,0,SND-1); sp_[y,xx]=colr
     nf+=1
-    if A.data and nf%6==0:
+    if A.data and nf%(6*(A.raw or 1)+(1 if A.raw>1 else 0))==0:      # in pieces: every part of the HDMI frame in turn
         f0=fields[0]; blank=np.concatenate([f0[:14].ravel(),f0[260:263].ravel(),f0[14:260,:104].ravel(),f0[14:260,764:].ravel()])      # samples outside the picture
         lvh=np.bincount(lv,minlength=64)[:64] if m else np.zeros(64,int)
         emp=int(((Y1<30)&((Y1!=0)|(g[0::4]!=0)|(g[1::4]!=128)|(g[3::4]!=128))).sum())                  # empty slots that are not empty
-        if dref is None or nf<120: dref=blank.copy(); lvset=set(np.nonzero(lvh)[0].tolist())|(lvset if dref is not None and nf>6 else set())
+        if dref is None or nf<(300*A.raw if A.raw else 120): lvset=set(np.nonzero(lvh)[0].tolist())|(lvset if dref is not None else set()); dref=blank.copy()
         nb=int((np.abs(blank.astype(np.int16)-dref)>1).sum()); newl=sorted(set(np.nonzero(lvh)[0].tolist())-lvset)
         dtxt=padview.data(W,DATH,hraw,nb,newl,emp)
         k=(None if hraw is None else (hraw[0].tolist(),hraw[1]),nb,newl,emp)
@@ -307,17 +338,17 @@ while True:
             try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
             except BrokenPipeError: break
         if not lost[0]:
-            with vlock:
-                try: vid.stdin.write(out.tobytes())
-                except BrokenPipeError: print('%.1f s: stopped: the window was closed (exit code %s)'%(time.time()-t0,vid.poll()),file=sys.stderr,flush=True); break
+            newest[0]=out.tobytes(); fresh.set()
+            if gone[0]: print('%.1f s: stopped: the window was closed (exit code %s)'%(time.time()-t0,vid.poll()),file=sys.stderr,flush=True); break
         now=time.time()
         if tw: gapmax=max(gapmax,now-tw)
         tw=now; workmax=max(workmax,now-tr)
+        if now-tr>0.03: print('%.2f s: slow: %.0f ms on one piece, %.0f ms of it computing'%(now-t0,(now-tr)*1000,(time.thread_time()-tc)*1000),file=sys.stderr,flush=True)
         if A.snap and now-ts>=A.snapevery and not (snapt and snapt.is_alive()): ts=now; snapt=threading.Thread(target=snapper,args=(out.copy(),),daemon=True); snapt.start()
         if now-tl>=5:
             if rowend:
                 re_=np.array(rowend); print('HDMI frame ended at N64 line: min %d median %d max %d; inside the picture (18-257) %d of %d'%(re_.min(),np.median(re_),re_.max(),((re_>=18)&(re_<258)).sum(),len(re_)),flush=True); rowend.clear()
-            print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; longest wait between pictures %.0f ms, longest work on one %.0f ms)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),gapmax*1000,workmax*1000),file=sys.stderr,flush=True); tl=now; gapmax=workmax=0.0; lvn=0; lvl=lvr=0.0
+            print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),gapmax*1000,workmax*1000,idle/(now-tl)*100),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; lvn=0; lvl=lvr=0.0
 print('%d frames, repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound samples %d'%(n,ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,na),file=sys.stderr)
 if A.png:
     from PIL import Image; Image.fromarray(out).resize((W*3//2,(H+STRIP)*3//2),Image.NEAREST).save(A.png)
