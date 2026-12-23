@@ -88,8 +88,11 @@ With these rules `tools/exactlock.py` predicts every entry's slot from the clock
 - **Sound's place.** Sound sample k comes after floor(k x R + phase) picture samples. R is the picture rate divided by the
   sound rate: N x 773 / 3,094, with N the game's divider of the video clock (1,522 in the game used here).
 - **Some sound samples are left out.** In one paused game the stream lacked about 0.2 to 0.9 % of them, at times 20 to 60
-  in a frame; on another game screen none of 30,920. Everything after a missing one moves up by two units. We don't
-  know why. The picture samples are complete.
+  in a frame; on another game screen none of 30,920. Everything after a missing one moves up by two units. The picture
+  samples are complete. The ones left out are those equal to the sample before: in a recording of a game set to mono, no two
+  neighbours among 44,260 pairs were the same, where chance would give about 250, and at the holes the value a smooth curve
+  predicts lies a median of 1.5 from the sample before (43.7 at other places). So repeat the last sample to fill a hole:
+  nothing is lost. Measured in mono only, where both sides carry the same value.
 - **Header.** It sits at picture sample 1 to 128 of an N64 frame (173 of 173 frames).
 
 Checked against the tags of three recordings: 98.2 %, 97.2 % and 92.6 % of the visible picture samples on exactly the

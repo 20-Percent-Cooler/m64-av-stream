@@ -45,3 +45,33 @@ class Resampler:
         nx=self.pos+step*k; cut=min(int(nx)-1,len(self.q)); self.q=self.q[cut:]; self.pos=nx-cut
         if k<n: self.filled+=n-k; self.on=False                            # ran dry: refill before playing on
         return np.clip(np.rint(out),-32768,32767).astype('<i2')
+
+class SpacingRate:
+    """The rate from the places of the sounds: sound k comes after floor(k x R + phase) picture samples, so neighbours are R apart, or 2R, 3R .. where the
+    console left some out. Unlike a count (RateMeter) this isn't bent by the ones left out: quiet music lacks up to a quarter of them.
+    add() the picture-sample number of each sound; .rate is None until known. The first rate needs two windows that agree, a change three."""
+    def __init__(self,window=400): self.win=window; self.d=[]; self.n=0; self.last=None; self.rate=None; self.R=None; self.new=[]; self.avg=[0.0,0]
+    def add(self,at):
+        if not len(at): return False
+        d=np.diff(at) if self.last is None else np.diff(np.r_[self.last,at]); self.last=float(at[-1]); d=d[(d>30)&(d<20000)]
+        self.d.append(d); self.n+=len(d)
+        if self.n<self.win: return False
+        d=np.concatenate(self.d); self.d=[]; self.n=0
+        if self.R:
+            k=np.maximum(np.rint(d/self.R),1); ok=(k<=20)&(np.abs(d-k*self.R)<=2.5)
+            if ok.sum()>.8*(d<20*self.R).sum() and ok.sum()>50:
+                self.new=[]; s,c=self.avg; f=.98; self.avg=[s*f+d[ok].sum(),c*f+k[ok].sum()]; self.R=self.avg[0]/self.avg[1]; self.rate=PCLK/self.R; return False
+        r=np.percentile(d,15); near=d[np.abs(d-r)<=3]; r=near.mean(); k=np.maximum(np.rint(d/r),1); ok=(k<=8)&(np.abs(d-k*r)<=2.5+.004*r*k)
+        if ok.sum()<.7*(d<8*r).sum(): self.new=[]; return False
+        self.new=self.new+[r] if self.new and abs(r/self.new[-1]-1)<.004 else [r]
+        if len(self.new)<(3 if self.rate else 2): return False
+        self.new=[]; self.R=float(d[ok].sum()/k[ok].sum()); self.avg=[float(d[ok].sum()),float(k[ok].sum())]; self.rate=PCLK/self.R; return True
+
+MOST=64                                                                    # a longer hole can be lost signal: not bridged
+def bridge(y,miss,before=None):
+    """y: samples (n x channels), miss[i]: how many are missing before y[i]. Those of the short holes are put in: the console doesn't send a sample equal
+    to the one before, so each is the last one repeated. before: the last two samples of the piece before."""
+    miss=np.where((miss>0)&(miss<=MOST),miss,0); y=np.asarray(y,np.float32); b=2 if before is not None and len(before)==2 else 0
+    if b: y=np.r_[np.asarray(before,np.float32),y]; miss=np.r_[0,0,miss]
+    else: miss=miss.copy(); miss[:1]=0
+    return np.repeat(y,1+np.r_[miss[1:],0],axis=0)[b:] if len(y) else y

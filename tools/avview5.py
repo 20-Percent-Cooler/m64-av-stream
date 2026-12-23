@@ -44,7 +44,7 @@ def worker(inq,outq,fname,rname):
 
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument('--file'); ap.add_argument('--png'); ap.add_argument('--snap'); ap.add_argument('--wav'); ap.add_argument('--mute',action='store_true')
-    ap.add_argument('--full',action='store_true',help='show the whole 773-sample line'); ap.add_argument('--nowin',action='store_true'); ap.add_argument('--debug',action='store_true',help='say why a frame did not fit'); ap.add_argument('--keep',metavar='RAW',help='for tests: write the first 240 frames read to a file on exit'); ap.add_argument('--secs',type=float,default=0,help='stop after this long'); A=ap.parse_args()
+    ap.add_argument('--full',action='store_true',help='show the whole 773-sample line'); ap.add_argument('--nowin',action='store_true'); ap.add_argument('--usb',action='store_true',help='read the card straight from USB (uvcraw) instead of through the camera system; no root needed when macOS is not holding the card'); ap.add_argument('--crt',action='store_true',help='start with the CRT look (viewwin)'); ap.add_argument('--debug',action='store_true',help='say why a frame did not fit'); ap.add_argument('--keep',metavar='RAW',help='for tests: write the first 240 frames read to a file on exit'); ap.add_argument('--secs',type=float,default=0,help='stop after this long'); A=ap.parse_args()
     X0,X1=(0,LW) if A.full else (106,762); W=X1-X0; H=2*NL; live=not A.file; signal.signal(signal.SIGTERM,lambda *a: sys.exit(0)); say=lambda *a: print(*a,file=sys.stderr,flush=True)
     mode=[6]; procs=[]; from soundrate import Resampler; RES=Resampler(); RES.TARGET,RES.LIMIT=.22,.5; alock=threading.Lock(); rate=[None]; CH=[0,0]
     if live:
@@ -61,11 +61,12 @@ def main():
         setcard(); atexit.register(setcard,0x02)
         def again():
             for w in (1.0,2.0): time.sleep(w); setcard()
-        grab=subprocess.Popen([HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<24); src=grab.stdout; procs.append(grab); threading.Thread(target=again,daemon=True).start()
+        grab=subprocess.Popen([HERE+'/uvcraw','--mark','--keep','--backlog','64','-f','2','-r','1'] if A.usb else [HERE+'/rawgrab','-','0'],stdout=subprocess.PIPE,bufsize=1<<24); src=grab.stdout; procs.append(grab); threading.Thread(target=again,daemon=True).start()
     else: src=open(A.file,'rb')
     vid=None
     if live and not A.nowin:
-        vid=subprocess.Popen(['/opt/homebrew/bin/ffplay','-hide_banner','-loglevel','error','-fflags','nobuffer','-flags','low_delay','-probesize','32','-analyzeduration','0','-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
+        WIN=HERE+'/viewwin'; TAG=os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0      # own window, if built
+        vid=subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5','M64 AV stream: exact colours + exact right channel','tagged','area=%d,36,640,480'%(112-X0)]+(['crt'] if A.crt else []),stdin=subprocess.PIPE,bufsize=0) if TAG else subprocess.Popen(['/opt/homebrew/bin/ffplay','-hide_banner','-loglevel','error','-fflags','nobuffer','-flags','low_delay','-probesize','32','-analyzeduration','0','-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
             '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title','M64 AV stream: exact colours + exact right channel'],stdin=subprocess.PIPE,bufsize=0); procs.append(vid)
     if live and not A.mute:                                                # a steady 48 kHz from its own thread, as in avview4.py
         aud=subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0); procs.append(aud)
@@ -94,10 +95,21 @@ def main():
             except FileNotFoundError: pass
     # frames are read by their own thread, so none is missed while the main one is busy; repeats of the capture are dropped
     rq=queue.Queue(maxsize=90 if live else 4); st=collections.Counter()
+    MARK=b'UVCRAW-FRAME\0\0\0\0'
+    def whole():
+        """--usb: the next frame that is all there (a marker comes before each; a skipped stretch leaves a short one)"""
+        b=src.read(16)
+        while True:
+            if len(b)<16: return b''
+            if b[:16]==MARK:
+                b=b[16:]+src.read(FB-len(b)+16); i=b.find(MARK)
+                if len(b)<FB or i<0: return b
+                b=b[i:]; b+=src.read(max(16-len(b),0))
+            else: b=b[-15:]+src.read(1<<16); i=b.find(MARK); b=b[i:] if i>=0 else b
     def reader():
         last=None
         while True:
-            b=src.read(FB)
+            b=whole() if live and A.usb else src.read(FB)
             if len(b)<FB: rq.put(None); return
             c=zlib.crc32(b)
             if c==last: st['repeats']+=1; continue
@@ -111,7 +123,7 @@ def main():
         f=field[:,X0:X1]; f=f|(f>>7); out[0:H:2]=f; out[1:H:2]=f; s=out[H:]; s[:]=18; s[STRIP//2]=40
         if len(scope): x=np.arange(W); y=np.clip(STRIP//2-(scope[x*len(scope)//W].astype(np.int32)*(STRIP//2-1)>>15),0,STRIP-1); s[y,x]=(90,255,90)
         st['fields']+=1
-        if vid: vid.stdin.write(out.tobytes())
+        if vid: vid.stdin.write(out.tobytes()+(b'\1' if TAG else b''))
     END=258*LW                                                             # after this sample the field's picture is complete
     def use(r,rgb,L):
         nonlocal nextk,lastv,scope

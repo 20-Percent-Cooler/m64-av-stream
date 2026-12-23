@@ -2,7 +2,7 @@
 
 Only the 640 x 240 / 640 x 480 picture (samples 114-753 after horizontal sync, field lines 18-257): no controllers, no text.
 Time is counted in picture samples, the console's own clock, for picture and sound alike, so they stay together even where
-the capture lost something: a lost field is filled with the one before, missing sound with silence.
+the capture lost something: a lost field is filled with the one before, missing sound with the last sample held.
 240p: each line twice. 480i: ffmpeg's bwdif makes a full picture of every field. Then 4.5 times larger with hard pixel edges
 (2880 x 2160, 4:3), because YouTube keeps far more detail in a 2160p upload. Hardware encoder (HEVC), sound AAC 48 kHz.
 usage: m64rec.py IN.uvpk OUT.mp4 [--start SEC] [--end SEC] [--mono] [--no-monotrick] [--mbps 50] [--small]
@@ -17,7 +17,7 @@ ap.add_argument('--mbps',type=float,default=50); ap.add_argument('--small',actio
 A=ap.parse_args(); HERE=os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0,HERE)
 from soundfix import fix
 import soundlive
-from soundrate import PCLK
+from soundrate import PCLK,bridge,MOST
 LW,NL=773,263; FF='/opt/homebrew/bin/ffmpeg'
 if not os.path.exists(FF): FF='ffmpeg'
 LUT=np.load(HERE+'/convlut.npy').reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()
@@ -80,21 +80,22 @@ if not ft: sys.exit('no pictures in '+A.src)
 i480=sum(f[1] for f in ft)*2>len(ft); FPS=(48681812*2,3094*525) if i480 else (48681812,3094*263); fps=FPS[0]/FPS[1]
 end=min(A.end,ft[-1][0]); start=next((t for t,_ in ft if t>=A.start),ft[-1][0]); dur=end-start
 if dur<=0: sys.exit('nothing between --start and --end')
-# Sound: every sample goes where its time says. The console leaves out the samples in which both channels are exactly 0 (none among 1,029,863
-# sent; 10,739 with one channel at 0), so the places without a sample are zeros.
+# Sound: every sample goes where its time says. The console doesn't send a sample equal to the one before (docs/stream-format.md), so in a hole the
+# last one is held, however long it is (0 there would click).
 rate=gaps=0; pcm=np.zeros((int(dur*48000),2),'<i2')
 if snd:
-    T=np.concatenate([t for t,_ in snd]); S=repaired(np.concatenate([b for _,b in snd])); d=np.diff(T); med=np.median(d[d>0]) if (d>0).any() else 0
-    if len(T)>1000 and med:
-        cut=np.nonzero(d>3*med)[0]; a=np.r_[0,cut+1]; b=np.r_[cut,len(T)-1]; long=b-a>200                # unbroken stretches: samples / time = the rate
-        if long.any(): rate=float((b-a)[long].sum()/(T[b]-T[a])[long].sum())
-    if rate:
-        k=np.arange(len(T)); at=np.empty(len(T)); nxt=0.0                                    # at: position in samples, even within a stretch
-        for p,q in zip(a,b):
-            w=T[p:q+1]*rate-np.arange(q-p+1); base=max(np.median(w),nxt); at[p:q+1]=base+np.arange(q-p+1); nxt=at[q]+1
-        e=np.nonzero(np.diff(at)>1.5)[0]; gaps=float((np.diff(at)-1).sum()/rate)
-        X=np.r_[at,at[e]+1,at[e+1]-1]; Y=np.r_[S,np.zeros((2*len(e),2),S.dtype)].astype(np.float32); o=np.argsort(X,kind='stable'); X=X[o]; Y=Y[o]
-        t=(start+np.arange(len(pcm))/48000)*rate; pcm=np.c_[np.interp(t,X,Y[:,0],0,0),np.interp(t,X,Y[:,1],0,0)]; pcm=np.rint(pcm).astype('<i2')
+    T=np.concatenate([t for t,_ in snd]); S=repaired(np.concatenate([b for _,b in snd])).astype(np.float32); d=np.diff(T)*PCLK
+    if len(T)>1000:
+        near=lambda w: w[np.abs(w-np.percentile(w,15))<=3].mean()          # neighbours are R picture samples apart, or 2R, 3R .. where some were left out
+        R=near(d); rate=PCLK/R; loc=np.full(len(d),R)
+        for i in range(0,len(d)-999,1000):                                 # the game can change the rate
+            r=near(d[i:i+1000]); k=max(round(r/R),1)
+            if abs(r/R/k-1)>.004: loc[i:i+1000]=r
+        miss=np.r_[0,np.rint(d/loc).astype(np.int64)-1]; hole=np.where((miss>0)&(miss<=MOST),miss,0); new=np.arange(len(T))+np.cumsum(hole); S=bridge(S,hole)      # new: where each sample is in the bridged S
+        at=np.interp(np.arange(len(S)),new,T*rate); e=np.nonzero(np.diff(at)>MOST)[0]; gaps=float((np.diff(at)[e]-1).sum()/rate)
+        print('sound: %d short holes filled (%d samples)'%((hole>0).sum(),hole.sum()))
+        X=np.r_[at,at[e+1]-1]; Y=np.r_[S,S[e]]; o=np.argsort(X,kind='stable'); X=X[o]; Y=Y[o]
+        t=(start+np.arange(len(pcm))/48000)*rate; pcm=np.c_[np.interp(t,X,Y[:,0],0,0),np.interp(t,X,Y[:,1],0,0)]; pcm=np.rint(np.clip(pcm,-32768,32767)).astype('<i2')
 wav=tempfile.NamedTemporaryFile(suffix='.wav',delete=False).name
 w=wave.open(wav,'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(pcm.tobytes()); w.close()
 if A.picture:
@@ -149,4 +150,4 @@ for x in decode(False,True):
 if half is not None: put480(1,pair[1] if pair[1] is not None else half)
 if de: de.end()
 enc.stdin.close(); rc=enc.wait(); os.unlink(wav)
-print('%s: %.1f s, %s at %.3f/s, %d pictures (%d filled in, %d not used), sound %.0f/s, %.1f s of it digital silence, made in %.0f s, exit %d'%(A.out,dur,'480i' if i480 else '240p',fps,nout,filled,late,rate,gaps,time.time()-t0,rc)); sys.exit(rc)
+print('%s: %.1f s, %s at %.3f/s, %d pictures (%d filled in, %d not used), sound %.0f/s, %.1f s of it longer holes: last sample held, made in %.0f s, exit %d'%(A.out,dur,'480i' if i480 else '240p',fps,nout,filled,late,rate,gaps,time.time()-t0,rc)); sys.exit(rc)

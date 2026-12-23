@@ -26,11 +26,14 @@ ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card strai
 ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that is already running (as root, which macOS wants for taking the card): sudo uvcraw --serve --card conv --backlog 64 --pack -k 2 -f 2 -r 1 -o DIR/data --ctl DIR/ctl, both FIFOs. It stays up between viewers; echo quit > DIR/ctl ends it')
 ap.add_argument('--recdir',metavar='DIR',help='with --usb / --raw: signal USR1 starts and stops a recording of the stream as it arrives (picture and sound, about 50 MB/s, 15 minutes at most) in DIR; m64rec.py makes a video of it. No hand-over checks meanwhile')
 ap.add_argument('--crt',action='store_true',help='start with the CRT look (needs viewwin built; the window\'s menu Picture, command-1 / command-2, switches it at any time). Only the window: snapshots, --pipe and recordings stay unfiltered')
+ap.add_argument('--exact',action='store_true',help='exact sound of a game set to mono, from the card\'s mode 0xF030=06 (exactmono.py): no red in the picture (green stands in), no buttons, no hand-over checks; not with --raw / --usb')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
 A=ap.parse_args()
 if A.usb and not A.raw: A.raw=2
+if A.exact and A.raw: ap.error('--exact reads the card through the camera system: not with --raw / --usb')
+CARD=(0x06,0x00) if A.exact else (0x00,0x04)
 ap2=None
 if A.flags: A.full=True
 # --flags colours. In the converting mode the flags byte arrives only as pixel B's level, which separates these groups:
@@ -53,8 +56,8 @@ PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
 LUT=np.load(os.path.join(HERE,'convlut.npy')).reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()      # R G B 0 as one number: looked up and stored in one go                    # build once with mklut.py
 _m=np.loadtxt(os.path.join(HERE,'..','data','convint.txt'))        # the card's conversion (see mklut.py), here as real numbers for the sound bytes
 CM=np.c_[_m[:9].reshape(3,3)/4096.0,[(_m[9]-2048)/4096.0,128+(_m[10]-2048)/4096.0,128+(_m[11]-2048)/4096.0]]; CI=np.linalg.inv(CM[:,:3]).astype(np.float32); CC=CM[:,3].astype(np.float32)
-from soundrate import RateMeter,Resampler
-METER=RateMeter(); RES=Resampler()                                 # the game sets the sound rate: measured from the stream
+from soundrate import SpacingRate,Resampler,PCLK,bridge
+METER=SpacingRate(); npos=0; RES=Resampler()                                 # the game sets the sound rate: measured from the stream
 live=not A.file
 if live:
     sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import cardctl
@@ -73,7 +76,7 @@ if live:
     clock_=threading.Lock()
     def resetup():     # from the helper threads: one at a time, and a card that is not there is no reason to stop
         with clock_:
-            try: setcard(0x00,0x04)
+            try: setcard(*CARD)
             except Exception as x: print('card not set up: %s'%x,file=sys.stderr,flush=True)
     # Are the controls handed over (header entry A4, A blue = 01)? This card mode reads 01 as 00, so the card goes to the exact mode
     # (0xF030 = 04) for a moment: while left + right shoulder + Z + Start are held, at the start, and when the signal comes back.
@@ -102,7 +105,7 @@ if live:
             hand[0]=None; tries[0]+=1
             if tries[0]<3: due[0]=time.time()+3
             else: tries[0]=0
-    if not A.raw: setcard(0x00,0x04); atexit.register(setcard,0x02,0x00)
+    if not A.raw: setcard(*CARD); atexit.register(setcard,0x02,0x00)
     signal.signal(signal.SIGTERM,lambda *a: sys.exit(0))
     class Server:                                                            # --usb: the running uvcraw, used like a child process
         def __init__(s,d):
@@ -134,7 +137,7 @@ if live:
     import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB),True]       # the sound repair (soundlive.c), if built
     TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
     if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
-    WOPT=(['tagged','area=%d,36,640,480'%(112-X0)]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB else []))) if TAG else []
+    WOPT=(['tagged','area=%d,36,640,480'%(112-X0)]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
     def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
@@ -211,10 +214,12 @@ if live:
     sndq=queue.Queue(maxsize=100)
     def sounder():
         global R,L_,lvn,lvl,lvr
-        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; none=0; fixing=False; same=None
+        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; none=0; fixing=False; same=None; wait=np.zeros(0); lastat=None; tail=np.zeros((0,2)); q=None      # wait: the places of the sounds not played yet
         while True:
             q=sndq.get()
-            if q is None:
+            if isinstance(q,tuple) and len(q)==2: q,sat_=q; wait=np.r_[wait,sat_]
+            if isinstance(q,tuple): pcm=np.repeat(q[0][:,None],2,1)            # --exact: finished samples
+            elif q is None:
                 none+=1
                 if none!=3 or not fixing: continue                          # the sound has stopped: give out what is held back
                 pcm=F.push(np.zeros((0,4),np.uint8),True)
@@ -225,7 +230,12 @@ if live:
                 if F: F.usemono(repair[1])
                 pcm=F.push(q) if fixing else np.concatenate((old,np.stack(DEC.decode(q[:,0],q[:,1],q[:,3],q[:,2]),1).astype(np.int16)))
             if not len(pcm): continue
-            if fixing and F.mono()!=same and np.abs(pcm).max()>300: same=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
+            if not A.exact:                                                 # the ones the console left out: put in, so that they neither click nor pull the sound together
+                w,wait=wait[:len(pcm)],wait[len(pcm):]
+                if METER.R and len(w)==len(pcm):
+                    miss=np.rint(np.diff(np.r_[w[0]-METER.R if lastat is None else lastat,w])/METER.R).astype(np.int64)-1; raw=pcm; pcm=np.clip(np.rint(bridge(pcm,miss,tail)),-32768,32767).astype(np.int16); tail=np.r_[tail,raw][-2:]
+                if len(w): lastat=w[-1]
+            if fixing and not A.exact and F.mono()!=same and np.abs(pcm).max()>300: same=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
             if A.mono: pcm=pcm[:,[1,1]]
             L_=(pcm[:,0]>>8); R=(pcm[:,1]>>8); f=pcm.astype(np.float64)**2; lvn+=len(f); lvl+=float(f[:,0].sum()); lvr+=float(f[:,1].sum())
             if aud:
@@ -264,6 +274,7 @@ def rebuild(coarse,tol,low,st):
     st[0],st[1]=p1,p2; return np.clip(out,-32768,32767)
 from sounddec import SoundDecoder
 DEC=SoundDecoder(_m)
+if A.exact: import exactmono; EX=exactmono.ExactMono()
 
 rowend=[]; hcand=hshown=None; hcount=0
 flat=np.zeros((2*NL+1)*LW,np.uint32); fields=flat[:2*NL*LW].view(np.uint8).reshape(2,NL,LW,4)[...,:3]; out=np.zeros((H+STRIP,W,3),np.uint8)
@@ -310,14 +321,23 @@ while True:
                     if not k[:4,:2].any() and not (k[:4,2]&0x7F).any() and not k[4,[0,2,3]].any() and k[4,1]<2: hand[0]=bool(k[4,1]); seen.set(); break
             if peek[0]==2 and int((Y1>=30).sum())>150000//(A.raw or 1): peek[0]=0      # converted pictures are back
             else: continue
-        elif due[0] and now>=due[0] and not lost[0] and not rec[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
-    e=slice(None) if pack and not pack[1] else np.nonzero(Y1>=30)[0]; y1=Y1[e]
-    kind=np.where(y1>110,2,np.where(y1>=54,1,0)).astype(np.uint8)        # 0 picture, 1 sound, 2 header
-    h50=np.nonzero(y1==50)[0]                                           # the header's last entry (level 50) belongs to nothing else: the five before it are header too
+        elif due[0] and not A.exact and now>=due[0] and not lost[0] and not rec[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
+    if A.exact:
+        gx=g.reshape(-1,4); had=EX.N; xs,xat=EX.frame(gx); xslot,xlv,xpx=exactmono.picture(gx,xat,EX.used); METER.rate=EX.rate() or METER.rate
+        if EX.N!=had: print('sound rate: %s'%('%.0f samples/s, exact'%EX.rate() if EX.N else 'looking for it again'),file=sys.stderr,flush=True)
+        if EX.st['frames']%300==0: print('exact sound: %s%s'%(', '.join('%s %d'%(k,v) for k,v in EX.st.items() if k!='twins'),'' if EX.st['twins']>.9 else '; THE TWO SIDES DIFFER: set the game to mono'),file=sys.stderr,flush=True)
+        if live and len(xs):
+            try: sndq.put_nowait((xs,))
+            except queue.Full: pass
+        elif len(xs): wavs.append(np.repeat(xs[:,None],2,1))
+        na+=len(xs); y1=xlv; kind=np.zeros(len(xlv),np.uint8); h50=np.zeros(0,int); ya=cb=cr=xlv; e=None
+    else: e=slice(None) if pack and not pack[1] else np.nonzero(Y1>=30)[0]; y1=Y1[e]
+    if not A.exact: kind=np.where(y1>110,2,np.where(y1>=54,1,0)).astype(np.uint8)        # 0 picture, 1 sound, 2 header
+    if not A.exact: h50=np.nonzero(y1==50)[0]                                           # the header's last entry (level 50) belongs to nothing else: the five before it are header too
     for h in np.nonzero(kind==2)[0]:
         if not ((h50>h)&(h50<=h+5)).any(): kind[h+1:h+6]=2              # a header cut off by the end of the frame
     for h in h50: kind[max(0,h-5):h+1]=2
-    ya=g[0::4][e]; cb=g[1::4][e]; cr=g[3::4][e]
+    if not A.exact: ya=g[0::4][e]; cb=g[1::4][e]; cr=g[3::4][e]
     # ---- frame header: say when it changes (only headers in one piece; the last entry's level, 50, belongs to nothing else)
     for h in h50:
         if h<5: continue
@@ -341,9 +361,12 @@ while True:
             hshown=key; print('%.1f s: header: A0 mark %s, A1 mark %s, last entry R %d G %d B %d, others %s, levels %s'%(time.time()-t0,'on' if lvl6[0]>110 else 'off','on' if lvl6[1]>110 else 'off',*a[5],'0' if abs(a[:5]).max()<=2 else a[:5].tolist(),lvl6),file=sys.stderr,flush=True)
     # ---- sound
     am=kind==1
-    if live:
+    sat=npos+np.cumsum(kind==0)[am]; npos+=int((kind==0).sum())               # where each sound sits, in picture samples
+    if not A.exact and METER.add(sat): print('sound rate: %.0f samples/s'%METER.rate,file=sys.stderr,flush=True)
+    if A.exact: pass
+    elif live:
         if am.any(): na+=int(am.sum())
-        try: sndq.put_nowait(np.stack((ya[am],cb[am],y1[am],cr[am]),1).astype(np.uint8) if am.any() else None)
+        try: sndq.put_nowait((np.stack((ya[am],cb[am],y1[am],cr[am]),1).astype(np.uint8),sat) if am.any() else None)
         except queue.Full: pass
     elif am.any():
         Ls,Rs=DEC.decode(ya[am],cb[am],cr[am],y1[am])      # sounddec.py: left, right as 16-bit samples
@@ -352,13 +375,13 @@ while True:
         if A.wav: wavs.append(pcm)
     # ---- picture, placed by the sync flags
     pm=kind==0; lv=y1[pm].astype(np.int16); m=len(lv)
-    if METER.add(m,int(am.sum())): print('sound rate: %.0f samples/s'%METER.rate,file=sys.stderr,flush=True)
     if m:
-        px=LUT.take((ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]); rgb=px.view(np.uint8).reshape(-1,4)[:,:3]      # rgb: the same memory
+        px=xpx if A.exact else LUT.take((ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]); rgb=px.view(np.uint8).reshape(-1,4)[:,:3]      # rgb: the same memory
         sm=lv>=47; sm[1:]&=lv[:-1]<45; sm[0]&=prevL<45                  # line starts
         st=np.nonzero(sm)[0]; ln=np.cumsum(sm)                           # ln = 0 before this frame's first line start
         col=np.arange(m)+col0
         if len(st): col=np.where(ln>0,np.arange(m)-st[np.maximum(ln-1,0)],col)
+        if A.exact and len(st)>1: col=exactmono.columns(st,m,xslot,lv,col)
         rows=np.empty(len(st)+1,np.int32); flds=np.empty(len(st)+1,np.int8); rows[0]=row; flds[0]=fld
         v49=(lv[st]==49).tolist(); sp=np.diff(st); nlines+=len(sp); ok=int((sp==LW).sum()); badlines+=len(sp)-ok
         if live and ok>=100//(A.raw or 1): alive[0]=max(alive[0],time.time())
