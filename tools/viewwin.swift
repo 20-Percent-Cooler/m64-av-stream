@@ -8,7 +8,7 @@
 //   crt     start with the CRT look            area    the part that is the game's picture (default: all of it); the rest is never filtered
 //   tagged  one more byte after each picture: 0 don't filter this one, 1 240p (every line there twice), 2 480i. Without it: 1
 //   stats   with the CRT look, once a second on stderr: pictures that came, that were handed to the screen, and the time between (median, longest)
-//   sound   menu "Sound": Left Side (command-L) and Right Side (command-R) on or off; with "repair" also Repair (command-3); each change is a line "sound LEFT RIGHT [REPAIR]" (1 on, 0 off) on stdout for the sender to act on
+//   sound   menu "Sound": Left Side (command-L) and Right Side (command-R) on or off; with "repair" also Repair (command-3) and Mono Trick (command-4: a better repair when both sides carry the same sound); each change is a line "sound LEFT RIGHT [REPAIR MONO]" (1 on, 0 off) on stdout for the sender to act on
 //   shot    no window: the first picture as it would look at SCALE, saved, and done          viewwin --tagged: exit code 0 = knows all this
 // SPDX-License-Identifier: GPL-3.0-or-later
 import AppKit
@@ -174,7 +174,7 @@ let view = View(frame: win.contentLayoutRect), del = Del()
 let menu = NSMenu(title: "Picture")
 for (i, t) in ["No Filter", "CRT Look"].enumerated() { let m = NSMenuItem(title: t, action: tube == nil && i == 1 ? nil : #selector(Del.pick(_:)), keyEquivalent: String(i + 1)); m.target = del; m.tag = i; menu.addItem(m) }
 let ears = NSMenu(title: "Sound")
-for (t, key) in [("Left Side", "l"), ("Right Side", "r")] + (opt.contains("repair") ? [("Repair", "3")] : []) { let m = NSMenuItem(title: t, action: #selector(Del.ear(_:)), keyEquivalent: key); m.target = del; m.state = .on; ears.addItem(m) }
+for (t, key) in [("Left Side", "l"), ("Right Side", "r")] + (opt.contains("repair") ? [("Repair", "3"), ("Mono Trick", "4")] : []) { let m = NSMenuItem(title: t, action: #selector(Del.ear(_:)), keyEquivalent: key); m.target = del; m.state = .on; ears.addItem(m) }
 func tick() { for m in menu.items { m.state = (m.tag == 1) == crt ? .on : .off } }
 func show() {      // main thread: the last picture again, or a new one
     guard let (d, t) = last else { return }

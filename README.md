@@ -59,10 +59,10 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/sounddec.py` | the quick sound decoder for the card's converting mode, used by `avview4.py` when `soundlive` isn't built and with `--file`. Both channels are approximate: against a clean soundtrack put through the card's formula about 13 % of the right samples and 31 % of the left were wrong, mostly by one step of 256 or a few, heard as static (`avview4.py --mono` plays the right in both ears) |
 | `tools/padview.py` | reads the four controllers' buttons from the header for `avview4.py` and draws them |
 | `tools/headrec.py` | records the exact header bytes over time, e.g. while buttons are pressed |
-| `tools/viewwin.swift` | plain video window for `avview4.py` that ignores plain keys; its menu Picture switches a CRT look on and off, drawn on the graphics chip (`avview4.py --crt` starts with it; recordings stay unfiltered), its menu Sound switches the left side, the right side and the sound repair on and off (build: see its first lines; without it ffplay is used) |
+| `tools/viewwin.swift` | plain video window for `avview4.py` that ignores plain keys; its menu Picture switches a CRT look on and off, drawn on the graphics chip (`avview4.py --crt` starts with it; recordings stay unfiltered), its menu Sound switches the left side, the right side, the sound repair and its mono trick on and off (build: see its first lines; without it ffplay is used) |
 | `tools/hdrdump.py` | reads all six bytes of the frame-header entries, live |
 | `tools/exactsound.py` | sound from the card's exact mode 0x06: right channel complete, left channel's high byte |
-| `tools/soundlive.c`, `tools/soundlive.py` | takes most of the static out of the live sound in `avview4.py`: the card's converting mode blurs the sound bytes (build: see the first lines of the `.c`; without it the static stays) |
+| `tools/soundlive.c`, `tools/soundlive.py` | takes most of the static out of the live sound in `avview4.py`: the card's converting mode blurs the sound bytes. Best with a game set to mono: both sides then carry the same sample, which it notices and uses (build: see the first lines of the `.c`; without it the static stays) |
 | `tools/soundrate.py` | measures the sound rate from the stream (the game sets it) and resamples to 48 kHz for `avview4.py` |
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
 | `tools/mklut.py` | builds the colour table `avview4.py` needs (once, about a minute) |

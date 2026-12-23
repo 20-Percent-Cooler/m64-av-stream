@@ -131,7 +131,7 @@ if live:
     WIN=HERE+'/viewwin'      # own window (viewwin.swift), if built: ffplay pauses or quits on a key press
     TITLE='M64 AV stream (sync-locked): picture + sound (R green, L orange)'
     # The window can filter the game's picture (samples 112-751 of field lines 18-257) if it knows after each picture what it is: 0 not the game, 1 240p, 2 480i.
-    import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB)]       # the sound repair (soundlive.c), if built
+    import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB),True]       # the sound repair (soundlive.c), if built
     TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
     if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
     WOPT=(['tagged','area=%d,36,640,480'%(112-X0)]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB else []))) if TAG else []
@@ -182,7 +182,7 @@ if live:
         for l in vid.stdout:
             f=l.split()
             if len(f)<3 or f[0]!=b'sound': continue
-            ears[:]=[f[1]==b'1',f[2]==b'1']; repair[0]=f[3:]==[b'1']; print('%.1f s: sound: left %s, right %s, repair %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,repair[0]))),file=sys.stderr,flush=True)
+            ears[:]=[f[1]==b'1',f[2]==b'1']; repair[:]=[x==b'1' for x in (f[3:]+[b'0',b'0'])[:2]]; print('%.1f s: sound: left %s, right %s, repair %s, mono trick %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,*repair))),file=sys.stderr,flush=True)
     if vid.stdout: threading.Thread(target=listen,daemon=True).start()
     def eared(o):      # over 5 ms, so that it doesn't click
         want=ears.copy()
@@ -211,7 +211,7 @@ if live:
     sndq=queue.Queue(maxsize=100)
     def sounder():
         global R,L_,lvn,lvl,lvr
-        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; none=0; fixing=False
+        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; none=0; fixing=False; same=None
         while True:
             q=sndq.get()
             if q is None:
@@ -222,8 +222,10 @@ if live:
                 none=0; old=np.zeros((0,2),np.int16)
                 if fixing and not repair[0]: old=F.push(np.zeros((0,4),np.uint8),True)
                 fixing=repair[0]
+                if F: F.usemono(repair[1])
                 pcm=F.push(q) if fixing else np.concatenate((old,np.stack(DEC.decode(q[:,0],q[:,1],q[:,3],q[:,2]),1).astype(np.int16)))
             if not len(pcm): continue
+            if fixing and F.mono()!=same and np.abs(pcm).max()>300: same=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
             if A.mono: pcm=pcm[:,[1,1]]
             L_=(pcm[:,0]>>8); R=(pcm[:,1]>>8); f=pcm.astype(np.float64)**2; lvn+=len(f); lvl+=float(f[:,0].sum()); lvr+=float(f[:,1].sum())
             if aud:

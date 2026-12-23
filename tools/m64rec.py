@@ -5,22 +5,30 @@ Time is counted in picture samples, the console's own clock, for picture and sou
 the capture lost something: a lost field is filled with the one before, missing sound with silence.
 240p: each line twice. 480i: ffmpeg's bwdif makes a full picture of every field. Then 4.5 times larger with hard pixel edges
 (2880 x 2160, 4:3), because YouTube keeps far more detail in a 2160p upload. Hardware encoder (HEVC), sound AAC 48 kHz.
-usage: m64rec.py IN.uvpk OUT.mp4 [--start SEC] [--end SEC] [--mono] [--mbps 50] [--small]
+usage: m64rec.py IN.uvpk OUT.mp4 [--start SEC] [--end SEC] [--mono] [--no-monotrick] [--mbps 50] [--small]
 SPDX-License-Identifier: GPL-3.0-or-later"""
 import sys,os,argparse,subprocess,threading,wave,tempfile,time,numpy as np
 ap=argparse.ArgumentParser(); ap.add_argument('src'); ap.add_argument('out')
 ap.add_argument('--start',type=float,default=0,help='seconds into the recording'); ap.add_argument('--end',type=float,default=1e9)
 ap.add_argument('--mono',action='store_true',help='the right channel on both sides (this card mode loses part of the sound; soundfix.py puts the right one back better than the left)')
+ap.add_argument('--no-monotrick',action='store_true',help='repair the sound of a game set to mono like stereo (without this, where both sides carry the same sample that is used: far fewer errors; needs soundlive.c built)')
 ap.add_argument('--picture',metavar='MP4',help='only the sound is made anew; the picture is copied from this file (an earlier one with the same --start and --end)')
 ap.add_argument('--mbps',type=float,default=50); ap.add_argument('--small',action='store_true',help='a quick 640 x 480 copy, to find the cuts')
 A=ap.parse_args(); HERE=os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0,HERE)
 from soundfix import fix
+import soundlive
 from soundrate import PCLK
 LW,NL=773,263; FF='/opt/homebrew/bin/ffmpeg'
 if not os.path.exists(FF): FF='ffmpeg'
 LUT=np.load(HERE+'/convlut.npy').reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()
 CONV=np.loadtxt(HERE+'/../data/convint.txt').ravel()
 
+def repaired(g):
+    lib=None if A.no_monotrick else soundlive.load()
+    if not lib: return fix(CONV,g,A.mono)
+    x,k=soundlive.LiveFix(lib,CONV).whole(g); print('sound: %.1f %% of it mono, repaired as such'%(100*k.mean()))
+    if k.all(): return x.astype(np.int32)
+    y=fix(CONV,g,A.mono); y[k]=x[k]; return y
 def pieces():
     with open(A.src,'rb') as f:
         while True:
@@ -76,7 +84,7 @@ if dur<=0: sys.exit('nothing between --start and --end')
 # sent; 10,739 with one channel at 0), so the places without a sample are zeros.
 rate=gaps=0; pcm=np.zeros((int(dur*48000),2),'<i2')
 if snd:
-    T=np.concatenate([t for t,_ in snd]); S=fix(CONV,np.concatenate([b for _,b in snd]),A.mono); d=np.diff(T); med=np.median(d[d>0]) if (d>0).any() else 0
+    T=np.concatenate([t for t,_ in snd]); S=repaired(np.concatenate([b for _,b in snd])); d=np.diff(T); med=np.median(d[d>0]) if (d>0).any() else 0
     if len(T)>1000 and med:
         cut=np.nonzero(d>3*med)[0]; a=np.r_[0,cut+1]; b=np.r_[cut,len(T)-1]; long=b-a>200                # unbroken stretches: samples / time = the rate
         if long.any(): rate=float((b-a)[long].sum()/(T[b]-T[a])[long].sum())

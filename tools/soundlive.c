@@ -2,6 +2,7 @@
 // In the card's converting mode a sound entry's bytes come back only to about one step: a step in the right high byte is 256 in the sample
 // (static), and the left high byte is known only to a range. For each sample all values that fit are kept; first the choice with the smoothest curve
 // (Viterbi on second differences), then changes that make the sound easier to predict from its own past (linear prediction).
+// A game set to mono sends the same sample on both sides: the values that fit are far fewer then. Seen from the entries themselves, piece by piece.
 // Works on HOP samples at a time and looks LOOK samples ahead, so the sound comes at most HOP + LOOK samples later.
 // build: cc -O3 -shared -fPIC -o tools/soundlive.dylib tools/soundlive.c
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -19,7 +20,7 @@
 typedef struct { double c[K], w[K], v[K]; int lo[K], n; } Cand;      // values, cost while predicting, cost while smoothing
 typedef struct {
     int m[12]; double inv[9], off[3]; int lev0[256], lev1[256];
-    uint8_t in[ACT * 4]; int have;
+    uint8_t in[ACT * 4]; int have, mono, nomono;
     double past[2][CTX];
 } State;
 static int wrap(int v) { return ((v + 32768) & 65535) - 32768; }
@@ -63,6 +64,23 @@ static void left(const State *s, const uint8_t *g, int lo, Cand *o) {
         if (h < 0 || h > 255) continue;
         int k = o->n++, edge = h == a || h == z; o->c[k] = wrap(h << 8 | (lo & 255)); o->w[k] = edge ? 3 : 0; o->v[k] = edge ? 3600 : 0; o->lo[k] = 0;
     }
+}
+// the values that fit if left and right are the same sample; returns how far the best one is off the card's own formula (99: none fits)
+static int both(const State *s, const uint8_t *g, Cand *o) {
+    int y = g[0], cb = g[1], cr = g[3], x[3], low = 99; const int *m = s->m; double q[3] = { y + .5 - s->off[0], cb + .5 - s->off[1], cr + .5 - s->off[2] };
+    for (int i = 0; i < 3; i++) x[i] = (int)lrint(s->inv[3 * i] * q[0] + s->inv[3 * i + 1] * q[1] + s->inv[3 * i + 2] * q[2]);
+    int b0 = (x[0] < x[2] ? x[0] : x[2]) - 1, b1 = (x[0] > x[2] ? x[0] : x[2]) + 1; o->n = 0;
+    if (b1 - b0 > 6) return 99;                                                                    // the two low bytes are too far apart
+    for (int G = x[1] - 1; G <= x[1] + 1; G++) {
+        int e0 = 99, v = 0; if (G < 0 || G > 255 || G < s->lev0[g[2]] || G > s->lev1[g[2]]) continue;
+        for (int b = b0; b <= b1; b++) {
+            if (b < 0 || b > 255) continue;
+            int e = abs(((m[0] * b + m[1] * G + m[2] * b + m[9]) >> 12) - y) + abs(((m[3] * b + m[4] * G + m[5] * b + m[10]) >> 12) + 128 - cb) + abs(((m[6] * b + m[7] * G + m[8] * b + m[11]) >> 12) + 128 - cr);
+            if (e < e0) { e0 = e; v = wrap(G << 8 | b); }
+        }
+        if (e0 < 99) { int k = o->n++; o->c[k] = v; o->lo[k] = v & 255; o->w[k] = 40.0 * e0; o->v[k] = 1e5 * e0 * e0; if (e0 < low) low = e0; }
+    }
+    return low;
 }
 // one value for each sample so that the curve goes on smoothly from the two before (p2, p1)
 static void smooth(const Cand *c, int n, double p2, double p1, int *k) {
@@ -134,18 +152,24 @@ static void refine(double *y, const Cand *c, int n, int *k) {
     }
 }
 static int step(State *s, int n, int out, int16_t *o) {
-    static _Thread_local Cand c[ACT]; static _Thread_local double y[N]; int k[ACT], lo[ACT];
+    static _Thread_local Cand c[ACT]; static _Thread_local double y[N]; int k[ACT], lo[ACT], hit = 0, off = 0;
+    for (int i = 0; i < n; i++) { int e = both(s, s->in + 4 * i, c + i); hit += e == 0; off += e > 1; }      // mono: 96 % fit exactly and all within one step; stereo: about 1 %
+    s->mono = !s->nomono && hit >= .85 * n && off <= .01 * n;
+    if (s->mono) for (int i = 0; i < n; i++) if (!c[i].n) right(s, s->in + 4 * i, c + i);
     for (int ch = 1; ch >= 0; ch--) {                 // the right side first: its choice says which left low byte goes with it
-        for (int i = 0; i < n; i++) if (ch) right(s, s->in + 4 * i, c + i); else left(s, s->in + 4 * i, lo[i], c + i);
+        if (!s->mono) for (int i = 0; i < n; i++) { if (ch) right(s, s->in + 4 * i, c + i); else left(s, s->in + 4 * i, lo[i], c + i); }
         double *p = s->past[ch]; smooth(c, n, p[CTX - 2], p[CTX - 1], k);
         memcpy(y, p, CTX * sizeof *y); for (int i = 0; i < n; i++) y[CTX + i] = c[i].c[k[i]];
         refine(y, c, n, k);
         if (ch) for (int i = 0; i < n; i++) lo[i] = c[i].lo[k[i]];
         for (int i = 0; i < out; i++) o[2 * i + ch] = (int16_t)y[CTX + i];
         memmove(p, y + out, CTX * sizeof *p);
+        if (s->mono) { memcpy(s->past[0], p, CTX * sizeof *p); for (int i = 0; i < out; i++) o[2 * i] = o[2 * i + 1]; break; }
     }
     memmove(s->in, s->in + 4 * out, 4 * (n - out)); s->have = n - out; return out;
 }
+int sl_mono(void *s) { return ((State *)s)->mono; }      // 1: the last piece was mono
+void sl_usemono(void *s, int on) { ((State *)s)->nomono = !on; }      // 0: repair mono sound like stereo
 // in: n entries of 4 bytes (Y0 Cb Y1 Cr). out: left, right, ...; room for n + ACT samples. end: no more is coming for now, give out everything. Returns the samples given out.
 int sl_push(void *h, const uint8_t *in, int n, int end, int16_t *out) {
     State *s = h; int got = 0;
