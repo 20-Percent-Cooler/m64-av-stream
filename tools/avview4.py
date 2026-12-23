@@ -22,7 +22,7 @@ ap.add_argument('--flags',action='store_true',help='with the whole line: colour 
 ap.add_argument('--apipe',metavar='PATH',help='write the decoded sound (s16le stereo, at the stream\'s own rate) to PATH, e.g. a FIFO a streamer reads; opened and written from its own thread, dropped if nobody reads it')
 ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded picture (640x240 rgb24: samples 112-751 of field lines 18-257) to PATH, e.g. a FIFO read by a streamer; --mute and no window if PATH is given with --nowin')
 ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (uvcraw, not the camera framework: less delay) and decode in pieces of 1/K of an HDMI frame: the window (or with --pipe the picture) is brought up to date after every piece. See --usb')
-ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that is already running (as root, which macOS wants for taking the card): sudo uvcraw --serve --card conv --backlog 12 -f 2 -r 1 -o DIR/data --ctl DIR/ctl, both FIFOs. It stays up between viewers; echo quit > DIR/ctl ends it')
+ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that is already running (as root, which macOS wants for taking the card): sudo uvcraw --serve --card conv --backlog 64 --pack -k 2 -f 2 -r 1 -o DIR/data --ctl DIR/ctl, both FIFOs. It stays up between viewers; echo quit > DIR/ctl ends it')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
@@ -47,7 +47,7 @@ import padview
 if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
 PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
-LUT=np.load(os.path.join(HERE,'convlut.npy'))                    # build once with mklut.py
+LUT=np.load(os.path.join(HERE,'convlut.npy')).reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()      # R G B 0 as one number: looked up and stored in one go                    # build once with mklut.py
 _m=np.loadtxt(os.path.join(HERE,'..','data','convint.txt'))        # the card's conversion (see mklut.py), here as real numbers for the sound bytes
 CM=np.c_[_m[:9].reshape(3,3)/4096.0,[(_m[9]-2048)/4096.0,128+(_m[10]-2048)/4096.0,128+(_m[11]-2048)/4096.0]]; CI=np.linalg.inv(CM[:,:3]).astype(np.float32); CC=CM[:,3].astype(np.float32)
 from soundrate import RateMeter,Resampler
@@ -108,7 +108,7 @@ if live:
             s.stdout=open(d+'/data','rb',buffering=1<<20)
         def poll(s): return None
         def terminate(s): tell('conv')
-    grab=Server(A.usb) if A.usb else subprocess.Popen([HERE+'/uvcraw','--serve','--ctl','-','--card','conv','--backlog','12','-f','2','-r','1'] if A.raw else [HERE+'/rawgrab','-','0'],stdin=subprocess.PIPE if A.raw else None,stdout=subprocess.PIPE,bufsize=1<<20 if A.raw else 1<<24); src=grab.stdout   # buffered: read(n) waits for all n bytes
+    grab=Server(A.usb) if A.usb else subprocess.Popen([HERE+'/uvcraw','--serve','--ctl','-','--card','conv','--backlog','64','--pack','-k',str(A.raw),'-f','2','-r','1'] if A.raw else [HERE+'/rawgrab','-','0'],stdin=subprocess.PIPE if A.raw else None,stdout=subprocess.PIPE,bufsize=1<<20 if A.raw else 1<<24); src=grab.stdout   # buffered: read(n) waits for all n bytes
     import threading as _t0
     def again():      # opening the card's video can switch its sharpening back on (0xF6B0; seen after a replug): set it up again once video runs
         for w in (1.0,2.0): time.sleep(w); resetup()
@@ -129,7 +129,8 @@ if live:
     TITLE='M64 AV stream (sync-locked): picture + sound (R green, L orange)'
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE],stdin=subprocess.PIPE,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
-    aud=None if A.mute else subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
+    def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
+    aud=None if A.mute else player()
     # Never leave an old picture standing: after 0.3 s without N64 lines (signal lost, card repeating one frame, or card
     # silent) this thread shows a notice, and sets the card up again after 0.5 s and then every 1.5 s (a console restart puts
     # 0xF039 back to 0xA4). alive[0] is the time of the last captured frame that held a good number of N64 lines.
@@ -170,10 +171,16 @@ if live:
     # ready, at most 0.4 s queued): fed straight from the frame loop it went silent after a few seconds.
     alock=threading.Lock()
     def feeder():
-        t0=time.time(); sent=0
+        global aud
+        t0=t00=tlate=time.time(); sent=late=0
         while aud and aud.poll() is None:
             due=int((time.time()-t0)*48000)-sent
             if due<240: time.sleep(0.004); continue
+            if due>14400: late+=1                                       # the player held us up for 0.3 s
+            elif time.time()-tlate>10: late=0; tlate=time.time()
+            if late>=5:                                                 # and again and again: it can start in a state where it never keeps up
+                print('%.1f s: sound player too slow: started again'%(time.time()-t00),file=sys.stderr,flush=True)
+                aud.kill(); aud=player(); late=0; tlate=t0=time.time(); sent=0; continue
             with alock: o=RES.pull(due,METER.rate)
             try: aud.stdin.write(o.tobytes())
             except (BrokenPipeError,ValueError): return
@@ -194,12 +201,12 @@ from sounddec import SoundDecoder
 DEC=SoundDecoder(_m)
 
 rowend=[]; hcand=hshown=None; hcount=0
-store=np.zeros((2*NL+1)*LW*3,np.uint8); flat=store.reshape(-1,3); fields=store[:2*NL*LW*3].reshape(2,NL,LW,3); out=np.zeros((H+STRIP,W,3),np.uint8)
+flat=np.zeros((2*NL+1)*LW,np.uint32); fields=flat[:2*NL*LW].view(np.uint8).reshape(2,NL,LW,4)[...,:3]; out=np.zeros((H+STRIP,W,3),np.uint8)
 VBL=np.zeros(2*NL+1,bool)                                                  # --flags: which lines are vertical blanking
 # lock state carried from one captured frame to the next
 prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
-R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=idle=0.0
+R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=idle=0.0; behind=caught=waitmax=0
 if live:
     threading.Thread(target=watch,daemon=True).start()
     try:                                                                    # macOS: this thread before background work (0x21 = user interactive)
@@ -207,7 +214,15 @@ if live:
     except (OSError,AttributeError): pass
 while True:
     RD=FB//A.raw if A.raw else FB
-    tq=time.time(); b=src.read(RD); idle+=time.time()-tq
+    tq=time.time(); pack=None
+    if live and A.raw:                                                      # uvcraw --pack: 24 bytes, then the slots in use (or, exact mode, all)
+        b=src.read(24); RD=24
+        if len(b)==24:
+            pack=np.frombuffer(b,'<u4').tolist()
+            if pack[0]!=0x4B505655: print('stopped: uvcraw does not send --pack pieces (an older one still running?)',file=sys.stderr,flush=True); break
+            RD=pack[3]*4; b=src.read(RD)
+    else: b=src.read(RD)
+    idle+=time.time()-tq
     if len(b)<RD:
         if live: print('%.1f s: stopped: the grabber sent no more pictures (exit code %s)'%(time.time()-t0,grab.poll()),file=sys.stderr,flush=True)
         break
@@ -228,7 +243,7 @@ while True:
             if peek[0]==2 and int((Y1>=30).sum())>150000//(A.raw or 1): peek[0]=0      # converted pictures are back
             else: continue
         elif due[0] and now>=due[0] and not lost[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
-    e=np.nonzero(Y1>=30)[0]; y1=Y1[e]
+    e=slice(None) if pack and not pack[1] else np.nonzero(Y1>=30)[0]; y1=Y1[e]
     kind=np.where(y1>110,2,np.where(y1>=54,1,0)).astype(np.uint8)        # 0 picture, 1 sound, 2 header
     h50=np.nonzero(y1==50)[0]                                           # the header's last entry (level 50) belongs to nothing else: the five before it are header too
     for h in np.nonzero(kind==2)[0]:
@@ -273,7 +288,7 @@ while True:
     pm=kind==0; lv=y1[pm].astype(np.int16); m=len(lv)
     if METER.add(m,int(am.sum())): print('sound rate: %.0f samples/s'%METER.rate,file=sys.stderr,flush=True)
     if m:
-        rgb=LUT[(ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]]
+        px=LUT.take((ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]); rgb=px.view(np.uint8).reshape(-1,4)[:,:3]      # rgb: the same memory
         sm=lv>=47; sm[1:]&=lv[:-1]<45; sm[0]&=prevL<45                  # line starts
         st=np.nonzero(sm)[0]; ln=np.cumsum(sm)                           # ln = 0 before this frame's first line start
         col=np.arange(m)+col0
@@ -300,7 +315,7 @@ while True:
             rgb[(lv==38)&~vis]=FLAGCOL['hblank']; rgb[(lv==38)&vis&VBL[slot]&(rgb.max(1)<8)]=FLAGCOL['vblank']; rgb[lv==39]=FLAGCOL['both']
             rgb[lv==42]=FLAGCOL['burst']; rgb[(lv==40)|(lv==41)|((lv>=43)&(lv<=45))]=FLAGCOL['eq']
             rgb[lv==46]=FLAGCOL['vsync']; rgb[(lv==47)|(lv==48)]=FLAGCOL['hsync']; rgb[lv==49]=FLAGCOL['vhsync']
-        flat[ix]=rgb
+        flat[ix]=px
         prevL=int(lv[-1]); col0=int(col[-1])+1
     if A.raw and A.nowin and pipef and not inter:      # rows as they arrive: the picture after every piece, nothing else
         try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
@@ -309,9 +324,14 @@ while True:
         if now-tl>=5:
             print('%.0f s: %d pieces (%.0f a second), 240p, lines %d (not 773 long: %d), fields %d (odd length: %d), sound %.0f samples/s'%(now-t0,n,n/(now-t0),nlines,badlines,nfields,badfields,na/(now-t0)),flush=True); tl=now
         continue
+    # Behind (uvcraw says how much is waiting)? Then don't draw what a newer piece replaces at once:
+    # catching up goes nearly twice as fast. Every fourth is drawn all the same.
+    if live and A.raw:
+        behind=behind+1 if pack[5]>1.5*FB//A.raw else 0; waitmax=max(waitmax,pack[5])
+        if behind and behind%4: caught+=1; continue
     # ---- compose: weave the two fields (480i) or show each line twice (240p)
     if inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
-    else: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[0][:,X0:X1]
+    else: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=out[0:H:2]
     sp_=out[H:H+SND]; sp_[:]=18; sp_[SND//4]=40; sp_[3*SND//4]=40
     for ch,(c0,colr) in ((R,(SND//4,(90,255,90))),(L_,(3*SND//4,(255,170,60)))):
         xx=np.arange(W); v=ch[(xx*len(ch)//W)]; y=np.clip(c0-(v*(SND//4-1))//128,0,SND-1); sp_[y,xx]=colr
@@ -319,7 +339,7 @@ while True:
     if A.data and nf%(6*(A.raw or 1)+(1 if A.raw>1 else 0))==0:      # in pieces: every part of the HDMI frame in turn
         f0=fields[0]; blank=np.concatenate([f0[:14].ravel(),f0[260:263].ravel(),f0[14:260,:104].ravel(),f0[14:260,764:].ravel()])      # samples outside the picture
         lvh=np.bincount(lv,minlength=64)[:64] if m else np.zeros(64,int)
-        emp=int(((Y1<30)&((Y1!=0)|(g[0::4]!=0)|(g[1::4]!=128)|(g[3::4]!=128))).sum())                  # empty slots that are not empty
+        emp=pack[4] if pack and not pack[1] else int(((Y1<30)&((Y1!=0)|(g[0::4]!=0)|(g[1::4]!=128)|(g[3::4]!=128))).sum())                  # empty slots that are not empty
         if dref is None or nf<(300*A.raw if A.raw else 120): lvset=set(np.nonzero(lvh)[0].tolist())|(lvset if dref is not None else set()); dref=blank.copy()
         nb=int((np.abs(blank.astype(np.int16)-dref)>1).sum()); newl=sorted(set(np.nonzero(lvh)[0].tolist())-lvset)
         dtxt=padview.data(W,DATH,hraw,nb,newl,emp)
@@ -348,7 +368,7 @@ while True:
         if now-tl>=5:
             if rowend:
                 re_=np.array(rowend); print('HDMI frame ended at N64 line: min %d median %d max %d; inside the picture (18-257) %d of %d'%(re_.min(),np.median(re_),re_.max(),((re_>=18)&(re_<258)).sum(),len(re_)),flush=True); rowend.clear()
-            print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),gapmax*1000,workmax*1000,idle/(now-tl)*100),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; lvn=0; lvl=lvr=0.0
+            print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time, pieces not drawn to catch up %d, most waiting %.0f ms)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),gapmax*1000,workmax*1000,idle/(now-tl)*100,caught,waitmax/FB/60*1000),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; waitmax=0; lvn=0; lvl=lvr=0.0
 print('%d frames, repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound samples %d'%(n,ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,na),file=sys.stderr)
 if A.png:
     from PIL import Image; Image.fromarray(out).resize((W*3//2,(H+STRIP)*3//2),Image.NEAREST).save(A.png)

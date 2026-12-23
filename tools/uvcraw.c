@@ -15,6 +15,10 @@
  *   -f FORMAT -r FRAME   UVC format / frame index (default: the uncompressed format's 1920x1080 frame)
  *   -n BYTES             stop after this many payload bytes
  *   --mark               raw mode: a 16-byte marker "UVCRAW-FRAME\0\0\0\0" before each new frame
+ *   --pack               raw mode, card in conv: send only the slots in use (about one in five), in pieces of 1/K of an HDMI
+ *                        frame (-k). Each piece: six u32 (little-endian): "UVPK", kind, slots in the piece, entries that
+ *                        follow, empty slots that were not blank, bytes still waiting in this program; then 4 bytes an entry
+ *                        (Y0 Cb Y1 Cr). Kind 0 = slots in use, 1 = every slot (while --ctl has the card in the exact mode)
  *   --all                keep frames that repeat the one before (default: dropped, as the M64 stream repeats only
  *                        when the card does; an ordinary picture, e.g. a loop test, needs them)
  *   --card MODE          set the card's registers first, over USB (works while this program holds the card):
@@ -34,7 +38,9 @@
  *   --ctl FIFO           take commands from FIFO, one a line, while running: "exact" (0xF030=04 0xF039=00: header bytes
  *                        exact, no picture for --decode), "conv" (back), "setup" (all of --card's settings again), "quit".
  *                        "-" = standard input, whose end also ends the program
- *   --backlog MB         raw mode: how much may wait for a slow reader before it is skipped (default 2)
+ *   --backlog MB         raw mode: how much may wait for a slow reader before it is skipped (default 2, at most
+ *                        96; 4 MB is one HDMI frame, 16.7 ms). More = a reader that is held up loses nothing, but it
+ *                        shows older data until it has caught up
  *   --keep               on exit, keep the card from macOS's camera service (default: hand it back)
  *   --rows               with --decode: each piece sends only the picture rows finished since the last one, as records
  *                        "RW" u16 first-row u16 count u16 0 (little-endian) + count x 640 x rgb24 (stream.py --rawrows)
@@ -43,7 +49,8 @@
  *                        can be compared on / off)
  *   --tlog FILE          with --stamps: one line per piece (piece, arrival s, out s, backlog bytes)
  *   --flog FILE          timing study: a line per USB frame (arrival, repeat or not) and per decoded field (where it starts)
- *   --from FILE          with --decode: decode a saved grab (whole frames, as -o writes them) instead of the card
+ *   --from FILE          with --decode: decode a saved grab (whole frames, as -o writes them) instead of the card;
+ *                        with --pack: play it over and over at 60 frames a second, to test a reader without the card
  *   --lut FILE           the colour table for --decode (default: convlut.npy beside the program; mklut.py builds it)
  *   --conv FILE          the card's conversion numbers for --decode (default: ../data/convint.txt)
  *
@@ -176,7 +183,7 @@ static int setCard(const char *mode) {
 }
 
 /* ---------------------------------------------------------------- ring buffer between USB and the consumer */
-#define RING (64u << 20)
+#define RING (128u << 20)
 #define LAG (2u << 20)            /* more than this waiting (about 8 ms of stream): the old part is skipped */
 #define NSTAMP 8192
 static unsigned char *gRing;
@@ -249,16 +256,56 @@ static void *control(void *a) {
 
 /* raw mode consumer: the ring to stdout / the file; with --serve a FIFO, one reader after another */
 static const char *gOutPath;
+static int waitReader(void) {      /* --serve: wait for a reader without blocking, so that the program can still stop */
+    int fd;
+    while ((fd = open(gOutPath, O_WRONLY | O_NONBLOCK)) < 0) { if (gStop) return -1; usleep(20000); }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    gOut = fdopen(fd, "wb"); gRd = gWr;     /* start with what arrives now */
+    fprintf(stderr, "uvcraw: a reader is connected\n");
+    return 0;
+}
+static int readerGone(void) {      /* nobody reads any more: the end, or (--serve) back to conv and wait for the next one */
+    if (!gOutPath) { gStop = 1; return -1; }
+    fclose(gOut); gOut = NULL; gCmd = 2;
+    fprintf(stderr, "uvcraw: the reader has gone\n"); return 0;
+}
+/* --pack: the slots in use, a piece at a time */
+static int gPack; static volatile int gExact;
+static void *packWriter(void *a) {
+    (void)a;
+    const size_t piece = (size_t)(FB / gK) & ~(size_t)3;
+    unsigned char *o = malloc(piece); size_t in = 0, n = 0; unsigned odd = 0; int whole = 0;
+    for (;;) {
+        if (!gOut) { if (waitReader()) return NULL; in = 0; }
+        pthread_mutex_lock(&gMu);
+        while (gWr - gRd < 4 && !gStop) pthread_cond_wait(&gCv, &gMu);
+        unsigned long long w = gWr; pthread_mutex_unlock(&gMu);
+        if (gStop) return NULL;
+        if (w - gRd > gLag) { unsigned long long sk = (w - gRd) & ~3ull; gSkip += sk; gRd += sk; in = 0; continue; }
+        if (!in) { n = 0; odd = 0; whole = gExact; }
+        size_t at = (size_t)(gRd % RING), k = (size_t)(w - gRd);
+        if (k > RING - at) k = RING - at;
+        if (k > piece - in) k = piece - in;
+        k &= ~(size_t)3;
+        const unsigned char *p = gRing + at;
+        if (whole) { memcpy(o + n, p, k); n += k; }
+        else for (size_t i = 0; i < k; i += 4) {
+            unsigned v; memcpy(&v, p + i, 4);
+            if (p[i + 2] >= 30) { memcpy(o + n, &v, 4); n += 4; }
+            else if (v != 0x80008000u) odd++;            /* blank = Y 0, Cb 128, Y 0, Cr 128 */
+        }
+        gRd += k; in += k;
+        if (in < piece) continue;
+        unsigned long long wait = gWr - gRd;
+        unsigned h[6] = {0x4B505655u, (unsigned)whole, (unsigned)(piece / 4), (unsigned)(n / 4), odd, (unsigned)wait};
+        in = 0;
+        if (fwrite(h, 1, sizeof h, gOut) != sizeof h || fwrite(o, 1, n, gOut) != n || fflush(gOut)) if (readerGone()) return NULL;
+    }
+}
 static void *writer(void *a) {
     (void)a;
     for (;;) {
-        if (!gOut) {      /* --serve: wait for a reader without blocking, so that the program can still stop */
-            int fd;
-            while ((fd = open(gOutPath, O_WRONLY | O_NONBLOCK)) < 0) { if (gStop) return NULL; usleep(20000); }
-            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
-            gOut = fdopen(fd, "wb"); gRd = gWr;     /* start with what arrives now */
-            fprintf(stderr, "uvcraw: a reader is connected\n");
-        }
+        if (!gOut && waitReader()) return NULL;
         pthread_mutex_lock(&gMu);
         while (gWr == gRd && !gStop) pthread_cond_wait(&gCv, &gMu);
         unsigned long long w = gWr; pthread_mutex_unlock(&gMu);
@@ -266,9 +313,8 @@ static void *writer(void *a) {
         if (w - gRd > gLag) { gSkip += w - gRd; gRd = w; continue; }
         size_t o = (size_t)(gRd % RING), k = (size_t)(w - gRd); if (k > RING - o) k = RING - o;
         if (fwrite(gRing + o, 1, k, gOut) != k || fflush(gOut)) {
-            if (!gOutPath) { gStop = 1; return NULL; }
-            fclose(gOut); gOut = NULL; gCmd = 2;     /* the reader has gone: back to conv, wait for the next one */
-            fprintf(stderr, "uvcraw: the reader has gone\n"); continue;
+            if (readerGone()) return NULL;
+            continue;
         }
         gRd += k;
     }
@@ -699,7 +745,7 @@ static void closeCard(int keep) {
 
 static void usage(void) {
     fprintf(stderr, "usage: uvcraw [--info] [--card tag|conv|plain|off] [--name TEXT] [--keep] [-f FORMAT] [-r FRAME] [-n BYTES] [--xfers N]\n"
-                    "              [--mark] [--all] [--serve] [--backlog MB] [--ctl FIFO] [-o FILE]     raw payload bytes\n"
+                    "              [--mark] [--all] [--serve] [--backlog MB] [--ctl FIFO] [--pack [-k K]] [-o FILE]     raw payload bytes\n"
                     "              --decode --pipe P [--apipe A] [--mono] [-k K] [--rows] [--serve]     decoded M64 stream\n"
                     "              [--stamps] [--tlog FILE] [--flog FILE] [--from FILE] [--lut FILE] [--conv FILE]\n"
                     "every option is explained at the top of uvcraw.c\n");
@@ -716,10 +762,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mark")) gMark = 1;
         else if (!strcmp(argv[i], "--keep")) keep = 1;
         else if (!strcmp(argv[i], "--ctl") && i + 1 < argc) ctl = argv[++i];
-        else if (!strcmp(argv[i], "--backlog") && i + 1 < argc) { int m = atoi(argv[++i]); if (m < 1 || m > 48) { fprintf(stderr, "uvcraw: --backlog 1..48\n"); return 2; } gLag = (size_t)m << 20; }
+        else if (!strcmp(argv[i], "--backlog") && i + 1 < argc) { int m = atoi(argv[++i]); if (m < 1 || m > 96) { fprintf(stderr, "uvcraw: --backlog 1..96\n"); return 2; } gLag = (size_t)m << 20; }
         else if (!strcmp(argv[i], "--decode")) gDecode = 1;
         else if (!strcmp(argv[i], "--stamps")) gStamps = 1;
         else if (!strcmp(argv[i], "--rows")) gRows = 1;
+        else if (!strcmp(argv[i], "--pack")) gPack = 1;
         else if (!strcmp(argv[i], "--all")) gAll = 1;
         else if (!strcmp(argv[i], "--xfers") && i + 1 < argc) { gNx = atoi(argv[++i]); if (gNx < 1 || gNx > MAXXFER) { fprintf(stderr, "uvcraw: --xfers 1..%d\n", MAXXFER); return 2; } }
         else if (!strcmp(argv[i], "--flog") && i + 1 < argc) { if (!pathOk(argv[++i])) return 2; gFlog = fopen(argv[i], "w"); if (!gFlog) { perror(argv[i]); return 1; } }
@@ -745,6 +792,24 @@ int main(int argc, char **argv) {
     if (gTlog && !gStamps) { fprintf(stderr, "uvcraw: --tlog needs --stamps\n"); return 2; }
     if (gK < 1 || gK > 64) { fprintf(stderr, "uvcraw: -k 1..64\n"); return 2; }
     if (gDecode && (loadLut(lutPath) || loadConv(convPath))) return 1;
+    if (gPack && gLag < 2 * (size_t)(FB / gK)) gLag = 2 * (size_t)(FB / gK);     /* less than a piece would never let one through */
+    if (gPack && (gDecode || gMark)) { fprintf(stderr, "uvcraw: --pack goes with neither --decode nor --mark\n"); return 2; }
+    if (from && gPack) {      /* test a reader offline: a saved grab at 60 frames/s, over and over, through the live path */
+        FILE *f = fopen(from, "rb"); if (!f) { perror(from); return 1; }
+        gRing = malloc(RING); signal(SIGPIPE, SIG_IGN); signal(SIGINT, onsig); signal(SIGTERM, onsig);
+        if (gServe && out) gOutPath = out; else gOut = stdout;
+        pthread_t wt, ct; pthread_create(&wt, NULL, packWriter, NULL);
+        if (ctl) { FILE *cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; } pthread_create(&ct, NULL, control, cf); }
+        static unsigned char b[15360]; long long n = 0, np = 0; double t0 = now();
+        while (!gStop) {
+            size_t k = fread(b, 1, sizeof b, f); if (k < sizeof b) { rewind(f); continue; }
+            if (n % FB == 0) { gFrames++; frameStart(); }
+            data(b, k); n += k; if (gCmd) { gExact = gCmd == 1; gCmd = 0; }
+            double ahead = t0 + n / (60.0 * FB) - now(); if (ahead > 0.001) usleep((useconds_t)(ahead * 1e6));
+            if (n / (300LL * FB) > np) { np = n / (300LL * FB); fprintf(stderr, "uvcraw: %.0f s: replay, backlog skipped %lld MB, waiting %llu KB\n", now() - t0, gSkip >> 20, (gWr - gRd) >> 10); }
+        }
+        pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu); return 0;
+    }
     if (from) {      /* test the decoder offline: a saved grab (whole frames, no headers) through the live path */
         if (!gDecode) { fprintf(stderr, "uvcraw: --from needs --decode\n"); return 2; }
         FILE *f = fopen(from, "rb"); if (!f) { perror(from); return 1; }
@@ -777,7 +842,7 @@ int main(int argc, char **argv) {
         pthread_create(&wt, NULL, decoder, NULL);
         pthread_create(&pt, NULL, picWriter, NULL); hasPt = 1;
         if (gApipe) { pthread_create(&at, NULL, audWriter, NULL); hasAt = 1; }
-    } else pthread_create(&wt, NULL, writer, NULL);
+    } else pthread_create(&wt, NULL, gPack ? packWriter : writer, NULL);
     if (startXfers()) return 1;
     if (ctl) {     /* opened for reading and writing: a FIFO then has no end when a sender closes it */
         FILE *cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; }
@@ -790,8 +855,8 @@ int main(int argc, char **argv) {
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
         double t = now();
         if (gCmd) {
-            if (gCmd == 3) { if (card) setCard(card); }
-            else if (card && !strcmp(card, "conv")) { cardWrite(0xF039, gCmd == 1 ? 0x00 : 0x04); cardWrite(0xF030, gCmd == 1 ? 0x04 : 0x00); }
+            if (gCmd == 3) { if (card) setCard(card); gExact = 0; }
+            else if (card && !strcmp(card, "conv")) { cardWrite(0xF039, gCmd == 1 ? 0x00 : 0x04); cardWrite(0xF030, gCmd == 1 ? 0x04 : 0x00); gExact = gCmd == 1; }
             gCmd = 0;
         }
         /* recovery: the card resets (a sudo takeover re-enumerates it) and the HDMI source re-connects, which stops
@@ -825,8 +890,8 @@ int main(int argc, char **argv) {
             tw = t; bw = gBytes;
         }
         if (t - tl >= 5) {
-            fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s (new %.2f/s: the source sends %s), repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
-                    t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), ((gFrames - f0) - (gDups - d0)) / (t - tl), "59.99: less = frames lost in the card", gDups, gDrop >> 20, gSkip >> 20, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
+            fprintf(stderr, "uvcraw: %.0f s: %.1f MB/s, %.2f frames/s (new %.2f/s: the source sends %s), repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB, waiting %llu KB, transfers %lld (bytes min %lld avg %lld max %lld)\n",
+                    t - t0, (gBytes - b0) / (t - tl) / 1e6, (gFrames - f0) / (t - tl), ((gFrames - f0) - (gDups - d0)) / (t - tl), "59.99: less = frames lost in the card", gDups, gDrop >> 20, gSkip >> 20, (gWr - gRd) >> 10, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
             if (gDecode)
                 fprintf(stderr, "uvcraw: decode: %.0f pieces/s, pictures out %lld (replaced unsent %lld, rows out %lld), lines %lld (not 773 long: %lld, fields cut short after a gap %lld), fields %lld (odd: %lld), %s, sound %.0f samples/s%s\n",
                         (dPieces - p0) / (t - tl), gPicOut, gPicLost, gRowsOut, dLines, dBadLines, dGapFix, dFields, dBadFields, dInter ? "480i" : "240p",
