@@ -23,6 +23,7 @@ ap.add_argument('--apipe',metavar='PATH',help='write the decoded sound (s16le st
 ap.add_argument('--pipe',metavar='PATH',help='240p: also write each decoded picture (640x240 rgb24: samples 112-751 of field lines 18-257) to PATH, e.g. a FIFO read by a streamer; --mute and no window if PATH is given with --nowin')
 ap.add_argument('--raw',type=int,default=0,metavar='K',help='read the card straight from USB (uvcraw, not the camera framework: less delay) and decode in pieces of 1/K of an HDMI frame: the window (or with --pipe the picture) is brought up to date after every piece. See --usb')
 ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that is already running (as root, which macOS wants for taking the card): sudo uvcraw --serve --card conv --backlog 64 --pack -k 2 -f 2 -r 1 -o DIR/data --ctl DIR/ctl, both FIFOs. It stays up between viewers; echo quit > DIR/ctl ends it')
+ap.add_argument('--recdir',metavar='DIR',help='with --usb / --raw: signal USR1 starts and stops a recording of the stream as it arrives (picture and sound, about 50 MB/s, 15 minutes at most) in DIR; m64rec.py makes a video of it. No hand-over checks meanwhile')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
@@ -186,6 +187,23 @@ if live:
             except (BrokenPipeError,ValueError): return
             sent+=due
     if aud: threading.Thread(target=feeder,daemon=True).start()
+    # --recdir: the pieces go to the file from their own thread, so a slow disk does not hold up the picture
+    import queue
+    recq=queue.Queue(); rec=[None,0.0]                                      # rec: file name while recording, since when
+    def rectoggle(*a):
+        if rec[0]: rec[0]=None; recq.put(None)
+        elif A.recdir and A.raw: rec[1]=time.time(); rec[0]=os.path.join(A.recdir,time.strftime('m64-%Y%m%d-%H%M%S.uvpk')); recq.put(rec[0])
+    def recorder():
+        f=None; k=0; name=''
+        while True:
+            x=recq.get()
+            if isinstance(x,str): name=x; f=open(x,'wb',buffering=0); k=0; print('%.1f s: recording to %s'%(time.time()-t0,x),file=sys.stderr,flush=True)
+            elif x is None:
+                if f: f.close(); f=None; print('%.1f s: recording ended: %d pieces, %.0f MB'%(time.time()-t0,k,os.path.getsize(name)/1e6),file=sys.stderr,flush=True)
+            elif f:
+                try: f.write(x[0]); f.write(x[1]); k+=1
+                except OSError as e: print('%.1f s: recording failed: %s'%(time.time()-t0,e),file=sys.stderr,flush=True); rec[0]=None; f.close(); f=None
+    if A.recdir: signal.signal(signal.SIGUSR1,rectoggle); threading.Thread(target=recorder,daemon=True).start()
     atexit.register(lambda: [p.terminate() for p in (grab,vid,aud) if p])     # no helper windows left behind
 else: src=open(A.file,'rb'); aud=None
 
@@ -220,7 +238,10 @@ while True:
         if len(b)==24:
             pack=np.frombuffer(b,'<u4').tolist()
             if pack[0]!=0x4B505655: print('stopped: uvcraw does not send --pack pieces (an older one still running?)',file=sys.stderr,flush=True); break
-            RD=pack[3]*4; b=src.read(RD)
+            hb=b; RD=pack[3]*4; b=src.read(RD)
+            if rec[0]:
+                recq.put((hb,b))
+                if time.time()-rec[1]>900: rectoggle()
     else: b=src.read(RD)
     idle+=time.time()-tq
     if len(b)<RD:
@@ -242,7 +263,7 @@ while True:
                     if not k[:4,:2].any() and not (k[:4,2]&0x7F).any() and not k[4,[0,2,3]].any() and k[4,1]<2: hand[0]=bool(k[4,1]); seen.set(); break
             if peek[0]==2 and int((Y1>=30).sum())>150000//(A.raw or 1): peek[0]=0      # converted pictures are back
             else: continue
-        elif due[0] and now>=due[0] and not lost[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
+        elif due[0] and now>=due[0] and not lost[0] and not rec[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
     e=slice(None) if pack and not pack[1] else np.nonzero(Y1>=30)[0]; y1=Y1[e]
     kind=np.where(y1>110,2,np.where(y1>=54,1,0)).astype(np.uint8)        # 0 picture, 1 sound, 2 header
     h50=np.nonzero(y1==50)[0]                                           # the header's last entry (level 50) belongs to nothing else: the five before it are header too
@@ -351,6 +372,7 @@ while True:
         if ps not in PADS: PADS[ps]=padview.panel(W,ps)                     # each state is drawn once
         out[H+SND:H+SND+padview.PADH]=PADS[ps]
     if live and hand[0]: out[4:4+len(BANNER)]=BANNER
+    if live and rec[0]: out[H+6:H+16,W-16:W-6]=(255,0,0)                      # recording: a red square in the sound strip, not in the picture
     n+=1
     if live:
         if pipef and not inter:
