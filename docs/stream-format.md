@@ -19,14 +19,14 @@ has 960 x 1080 = 1,036,800 entry slots.
 | A green, A blue, A red | the entry's data |
 | B red | the **tag** |
 | B blue | sync flags (picture entries) or data (sound entries) |
-| B green | 0, except 0x80 in the first header entry |
+| B green | 0, except 0x80 in a header entry A0-A3 whose controller port is in use |
 
 | tag (B red) | entry |
 |---|---|
 | 0x00 | nothing (all six bytes are 0) |
 | 0x80 | picture sample |
 | 0xC0 | sound sample |
-| 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA8 | frame header: six entries in a row, once per N64 frame (per field in 480i) |
+| 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA8 | frame header: six entries, once per N64 frame (per field in 480i) |
 
 ### One entry, byte by byte
 
@@ -38,7 +38,7 @@ has 960 x 1080 = 1,036,800 entry slots.
 
     picture:  A = red, green, blue of one N64 sample (7 bits each)      B red = 0x80, B blue = sync flags
     sound:    A green:A blue = right sample, A red = left low byte      B red = 0xC0, B blue = left high byte
-    header:   A = 00 00 00 (last of the six: green 0C, red 04)          B red = 0xA0..0xA8   (* B green = 0x80 in the first)
+    header:   A = 00 00 00 (first four: red = buttons; last: green 0C, blue 16, red 04)  B red = 0xA0..0xA8, B blue = buttons   (* B green = 0x80: controller connected)
     nothing:  all six bytes 00
 
 ## How entries are packed into the HDMI frame
@@ -74,8 +74,26 @@ bursts on several HDMI rows.
 - **Per HDMI frame:** about 202,690 picture entries, 799 or 800 sound entries, 6 header entries: 19.6 % of the
   slots. The picture count varies by a few hundred from frame to frame, because the N64 runs at its own rate.
 
-Why a sound entry costs two picture entries of its run we do not know. How the data queued during HDMI vertical
-blanking is shared out over the top rows we did not work out either.
+### The rule behind the runs (240p, worked out 2026-12-22)
+
+With these rules `tools/exactlock.py` predicts every entry's slot from the clock alone:
+
+- **Units.** Count a picture sample as 1 unit, a sound sample as 2 (though it takes one slot), a header entry as 0, in
+  one count that never restarts. A run is always 128 units. A sound that would start on a run's last unit goes after the
+  next picture sample instead, so it is never split over two runs. This explains the 126 / 128 split above.
+- **When.** A run goes out when 1,536 more units (12 runs) have come in behind it, and starts 67 slots later.
+- **End of the HDMI frame.** Slots carry on from row 1,079 into row 0 of the next frame, so a run can be cut in two
+  there. What comes due in the blank rows waits and goes out in the top dozen rows, run after run with 0 to 21 empty
+  slots between them.
+- **Sound's place.** Sound sample k comes after floor(k x R + phase) picture samples. R is the picture rate divided by the
+  sound rate: N x 773 / 3,094, with N the game's divider of the video clock (1,522 in the game used here).
+- **Some sound samples are left out.** In one paused game the stream lacked about 0.2 to 0.9 % of them, at times 20 to 60
+  in a frame; on another game screen none of 30,920. Everything after a missing one moves up by two units. We don't
+  know why. The picture samples are complete.
+- **Header.** It sits at picture sample 1 to 128 of an N64 frame (173 of 173 frames).
+
+Checked against the tags of three recordings: 98.2 %, 97.2 % and 92.6 % of the visible picture samples on exactly the
+predicted slot. The last recording has many missing sounds and a capture frame lost; most misses are by a sample or two.
 
 Example from a grab in the card's tag mode, which shows four of the six bytes: (A green, A red, B green, tag).
 These picture samples were black, so their data bytes are 00:
@@ -259,9 +277,50 @@ not studied.
 
 ## Frame header
 
-Six entries in a row, tags A0 A1 A2 A3 A4 A8. Data bytes are 0 in the first five (the first also has B green =
-0x80); the last has A green = 0x0C and A red = 0x04. Identical in 240p and 480i, so the video mode is not announced
-here. The header is not an exact frame mark: it is sent at the start of the first burst after the N64 frame begins,
+Six entries, tags A0 A1 A2 A3 A4 A8 (all six bytes read with `tools/hdrdump.py`, 2026-12-22, a game in 240p):
+
+| tag | A green | A blue | A red | B green | B blue |
+|---|---|---|---|---|---|
+| A0 | 00 | 00 | **buttons 2** | **80 or 00** | **buttons 1** |
+| A1, A2, A3 | 00 | 00 | **buttons 2** | **80 or 00** | **buttons 1** |
+| A4 | 00 | **00 or 01** | 00 | 00 | 00 |
+| A8 | **0C** | **16** | **04** | 00 | 00 |
+
+- **A0 carries the buttons of controller 1**, live, in the N64 controller's own bit order (2026-12-22, one button at a time,
+  `tools/headrec.py`). B blue: A 80, B 40, Z 20, Start 10, D-pad up 08, down 04, left 02, right 01. A red: L 20, R 10, C-up 08,
+  C-down 04, C-left 02, C-right 01, and 80 with
+  L + R + Start, which an N64 controller reports in place of Start. **A1 is controller 2**, with the
+  same bits: all 14 buttons checked one at a time on port 2. **A2 is controller 3 and A3 controller 4**: a wired
+  controller moved from port 2 to 3 to 4 showed up in A1, A2 and A3 in turn, with the same bits; on ports
+  3 and 4 every button was seen, the D-pad direction only for up on port 3.
+- **The stick is not in the entries.** On port 2 it was held in all four directions and half way right while all six bytes of the
+  entries were read in three card modes (6 captured frames per position and mode): no header byte, tag, flag or empty slot
+  differed from the stick at rest. No sound entries were being sent at the time. The two HDMI info
+  packets the capture card keeps (picture format, audio format) did not change with that stick either. The card may ignore packets of
+  other kinds, so those are not ruled out.
+- **A4's A blue = 01 while the controls are handed over.** Holding L + R + Z + Start for about 1 second turns it on, and holding
+  them for 1 second again turns it off (0.98 s and 1.01 s, one time each). While it is on, neither the game nor the console's own
+  menu reacts to the buttons, but A0 still carries them: presumably for the AV adapter to use. Opening the console's own menu (Start + Z)
+  does not set it.
+  It works from a wired and from a wireless controller in port 1. From port 2 (wired) it
+  did not, in four tries of 0.7 to 1.3 s. The stick is not sent in this state either (port 1, four directions, all six
+  bytes). In the card's converting mode 01 and 00 read the same here, so the mark needs one of the exact modes.
+- **A8 is most likely the N64's line length.** A green and A blue as one 16-bit number (the order the right sound
+  sample uses) are 0x0C16 = 3,094: the video clocks in an NTSC line (the N64's horizontal sync register holds 3,093,
+  one less). A red = 4 is then the clocks per picture sample. 3,094 / 4 = 773.5, and the stream carries 773 samples a
+  line. With 48.681812 MHz / 3,094 / 263 the frame rate is 59.826 Hz (measured: 59.82). Not proven: no other line
+  length has been tried (PAL should read 0x0C6A = 3,178 if this is right).
+- **B green = 80 means "a controller is connected"** in A0 to A3: when a wired controller was moved from port 2 to 3 to 4,
+  the 80 went from A1 to A2 to A3, and it went off when the controller was unplugged.
+- **The header has room to spare.** All six bytes of every entry are readable, and 14 of the 36 have never been anything but 00, among them
+  A green and A blue of A0 to A3: two free bytes for each controller.
+- The zeros are not sound: they stay 0 while sound entries carry loud and quiet sound.
+- A blue and B blue were not read in 480i.
+
+The six are not always next to each other: in the top rows of an HDMI frame, where the console catches up after
+vertical blanking, picture entries can sit between them. None went missing in 1,790 headers.
+
+The header is not an exact frame mark: it is sent at the start of the first burst after the N64 frame begins,
 0 to 127 samples late, in a pattern that repeats every 5 frames in 240p (gaps between headers of 203,324 four
 times, then 203,198). The sync flags are the exact reference.
 

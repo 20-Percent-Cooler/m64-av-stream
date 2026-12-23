@@ -54,7 +54,15 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/modegrab.py` | grab N frames in a given card mode, then put the card back |
 | `tools/verify240p.py` | **print the timings from grabs**: samples per line, lines per frame, frame length, header, flags, sound rate |
 | `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, full colour, sound; `--full` shows the whole line, `--flags` colours it by sync flags; `--file` / `--png` make a still from a grab |
+| `tools/avview5.py` | live viewer for the card's exact full-colour mode (0xF030 = 0x00): exact picture, exact right sound channel in both ears. 240p NTSC only; `avview4.py` does 480i |
+| `tools/exactlock.py` | what `avview5.py` uses to place every sample by counting, as that mode has no tags or sync flags |
 | `tools/sounddec.py` | the sound decoder `avview4.py` uses in the card's converting mode: right channel close to exact, left approximate (`--mono` plays the right in both ears) |
+| `tools/padview.py` | reads the four controllers' buttons from the header for `avview4.py` and draws them |
+| `tools/headrec.py` | records the exact header bytes over time, e.g. while buttons are pressed |
+| `tools/viewwin.swift` | plain video window for `avview4.py` that ignores the keyboard (build: see its first lines; without it ffplay is used) |
+| `tools/hdrdump.py` | reads all six bytes of the frame-header entries, live |
+| `tools/exactsound.py` | sound from the card's exact mode 0x06: right channel complete, left channel's high byte |
+| `tools/soundrate.py` | measures the sound rate from the stream (the game sets it) and resamples to 48 kHz for `avview4.py` |
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
 | `tools/mklut.py` | builds the colour table `avview4.py` needs (once, about a minute) |
 | `tools/hdrbytes.py`, `tools/hdrlog.py`, `tools/syncmap.py`, `tools/gainprobe.py` | smaller probes used along the way |
@@ -68,7 +76,8 @@ All writes to the card go to the chip's memory, never its flash: unplugging the 
 ## What is not known or not tested
 
 - PAL consoles and PAL modes. We saw no flag that could mean PAL, but we had no PAL signal.
-- What the frame header's bytes mean. They were identical in 240p and 480i.
+- Where the analog stick is, if it is sent at all: the header carries every button of all four controllers, but not the stick.
+  The last entry looks like the N64's line length (docs/stream-format.md, "Frame header").
 - Why the two blanking flags mark a fixed 640 x 216 window (lines 30-245). They do not follow the program's video
   registers (tested); 640 x 3 = 1920 and 216 x 5 = 1080 suggest the console's own 1080p window (not tested).
 - Whether a real AV adapter does more than carry the name (for example, answer the console over DDC). With a

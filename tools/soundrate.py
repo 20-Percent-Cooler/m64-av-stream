@@ -1,0 +1,47 @@
+"""Sound rate of the stream, and playback at a steady 48 kHz (used by avview4.py).
+
+The console sends sound at whatever rate the game set (47,962 a second with our test program, about 32,000 with a game we
+tried). RateMeter works it out from the stream itself: picture samples come at a fixed pace, so sound samples per picture
+sample gives the rate, and data lost in the capture (which takes both along) doesn't bend it as a wall clock would.
+Resampler turns that rate into 48 kHz and trims its speed by up to 0.5 % to keep the queue at its target length."""
+import numpy as np
+PCLK=48681812/3094*773               # picture samples a second, NTSC, blanking included: a line is 3,094 video clocks and 773 samples (docs/stream-format.md)
+
+class RateMeter:
+    """add() the picture and sound samples of each piece; .rate is None until known. The first rate needs two
+    windows in a row that agree, a change six (3 s), so patchy sound in a scene change doesn't pass for a new rate."""
+    def __init__(self,window=0.5): self.win=window*PCLK; self.p=self.s=0; self.rate=None; self.good=[]; self.new=[]
+    def add(self,npic,nsnd):
+        self.p+=npic; self.s+=nsnd
+        if self.p<self.win: return False
+        r=self.s/self.p*PCLK; self.p=self.s=0
+        if r<3000: return False                                            # no sound in this window
+        if self.rate and abs(r/self.rate-1)<0.015:
+            self.good=(self.good+[r])[-40:]; self.rate=sum(self.good)/len(self.good); self.new=[]; return False
+        self.new=self.new+[r] if self.new and abs(r/self.new[0]-1)<0.015 else [r]
+        if len(self.new)>=(6 if self.rate else 2): self.good=self.new; self.new=[]; self.rate=sum(self.good)/len(self.good); return True   # a new rate
+        return False
+
+class Resampler:
+    """Queue of 16-bit stereo at the stream's rate -> 48 kHz (4-point cubic). pull(n) always returns n samples."""
+    OUT=48000; TARGET=0.15; LIMIT=0.40                                     # queue length in seconds: aim, most
+    def __init__(self): self.q=np.zeros((0,2),np.float32); self.pos=1.0; self.on=False; self.err=0.0; self.filled=0; self.dropped=0
+    def push(self,pcm,rate):
+        self.q=np.concatenate((self.q,pcm.astype(np.float32)))
+        if rate and len(self.q)>self.LIMIT*rate:                           # too far behind: back to the target
+            k=len(self.q)-int(self.TARGET*rate); self.q=self.q[k:]; self.dropped+=k
+        elif not rate: self.q=self.q[-24000:]
+    def pull(self,n,rate):
+        out=np.zeros((n,2),np.float32)
+        if not rate or (not self.on and len(self.q)<self.TARGET*rate): self.filled+=n; return out.astype('<i2')
+        if not self.on: self.on=True; self.err=0.0
+        self.err+=0.02*(len(self.q)/rate-self.TARGET-self.err)             # smoothed: pieces arrive a frame at a time
+        step=rate/self.OUT*(1+min(max(0.05*self.err,-0.005),0.005))
+        x=self.pos+step*np.arange(n); i=x.astype(np.int64); k=int(np.searchsorted(i,len(self.q)-2))    # k samples can be made
+        i=i[:k]; f=(x[:k]-i)[:,None].astype(np.float32)
+        if k:
+            a,b,c,d=self.q[i-1],self.q[i],self.q[i+1],self.q[i+2]
+            out[:k]=b+0.5*f*(c-a+f*(2*a-5*b+4*c-d+f*(3*(b-c)+d-a)))
+        nx=self.pos+step*k; cut=min(int(nx)-1,len(self.q)); self.q=self.q[cut:]; self.pos=nx-cut
+        if k<n: self.filled+=n-k; self.on=False                            # ran dry: refill before playing on
+        return np.clip(np.rint(out),-32768,32767).astype('<i2')

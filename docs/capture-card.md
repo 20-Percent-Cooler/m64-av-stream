@@ -86,11 +86,13 @@ A 4:2:2 capture has four bytes per pixel pair; the stream has six. Register 0xF0
 | 0xF030 | Y0 | C0 | Y1 | C1 | use |
 |---|---|---|---|---|---|
 | 0x02 | A green | A red | B green | B red (tag) | exact bytes with tags: counting, timing, right sound high byte |
-| 0x00, 0x04 | A green | A blue | B green | A red | exact full colour, but no tags |
-| 0x06 | 0 | 0 | 0 | B blue | exact sync flags / left sound high byte, nothing else |
+| 0x00, 0x04 | A green | A blue | B green | A red | exact full colour and the right sound channel, but no tags or flags (`tools/avview5.py` places the samples by counting) |
+| 0x06 | A green | A blue | B green | B blue | exact green, blue and sync flags; **right sound complete, left sound's high byte** (no red, no tags) |
 | 0x01, 0x03, 0x05, 0x07 | pairs doubled, values scaled | | | | not useful |
 
-No setting gives all six bytes. One setting gives all of them approximately: **0xF030 = 0x00 with 0xF039 = 0x04**
+(The 0x06 row said "0, 0, 0, B blue" until 2026-12-22: wrong. The header's last entry reads 0C 16 00 00 in that mode.)
+
+No setting we found gives all six bytes (every value of 0xF039 was tried with all eight of 0xF030). One setting gives all of them approximately: **0xF030 = 0x00 with 0xF039 = 0x04**
 turns on the card's RGB to YCbCr conversion (BT.601 full range). Then Y0, C0, C1 are Y, Cb, Cr of pixel A's three
 bytes and Y1 is the Y of pixel B, which mixes tag and flags:
 
@@ -107,4 +109,5 @@ predicts the card's bytes exactly for 98.84 % of samples; the rest are one off i
 colours are 7-bit, a table (`tools/mklut.py`) can turn Y, Cb, Cr back into R, G, B: 98.3 % of samples matched an
 exact grab in all three colours (about two thirds of the misses were sound entries counted as colours by that
 check). 1.9 % of the possible colours share their converted value with another colour and cannot be told apart.
-Sound bytes use all 8 bits, so sound through this mode is approximate.
+Sound bytes use all 8 bits, so sound through this mode is approximate; `tools/exactsound.py` takes it from mode 0x06
+instead, finding the sound entries without tags.
