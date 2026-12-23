@@ -27,12 +27,14 @@ ap.add_argument('--usb',metavar='DIR',help='with --raw: read from a uvcraw that 
 ap.add_argument('--recdir',metavar='DIR',help='with --usb / --raw: signal USR1 starts and stops a recording of the stream as it arrives (picture and sound, about 50 MB/s, 15 minutes at most) in DIR; m64rec.py makes a video of it. No hand-over checks meanwhile')
 ap.add_argument('--crt',action='store_true',help='start with the CRT look (needs viewwin built; the window\'s menu Picture, command-1 / command-2, switches it at any time). Only the window: snapshots, --pipe and recordings stay unfiltered')
 ap.add_argument('--exact',action='store_true',help='exact sound of a game set to mono, from the card\'s mode 0xF030=06 (exactmono.py): no red in the picture (green stands in), no buttons, no hand-over checks; not with --raw / --usb')
+ap.add_argument('--pal',action='store_true',help='start set up for PAL: 794 samples a line, 313 lines a field, 50 fields a second. Live it changes between PAL and NTSC by itself (not with --exact, --pipe, --usb, --flags, --wav)')
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
 A=ap.parse_args()
 if A.usb and not A.raw: A.raw=2
 if A.exact and A.raw: ap.error('--exact reads the card through the camera system: not with --raw / --usb')
+if A.pal and (A.exact or A.pipe or A.flags): ap.error('--pal: not with --exact, --pipe or --flags')
 CARD=(0x06,0x00) if A.exact else (0x00,0x04)
 ap2=None
 if A.flags: A.full=True
@@ -46,8 +48,8 @@ FLAGCOL={'hblank':(70,70,70),      # level 38 outside the 640 visible samples: f
          'vsync':(220,0,0),        # level 46: flags 4A (vertical sync)
          'hsync':(40,80,255),      # levels 47, 48: flags 54 / 56 (horizontal sync); also 4E
          'vhsync':(255,0,255)}     # level 49: flags 5E (vertical and horizontal sync together)
-HERE=os.path.dirname(os.path.abspath(__file__)); FB=1920*1080*2; LW=773; NL=263; STRIP=48; SND=48      # STRIP: everything below the picture; SND: the sound part of it
-X0,X1=(0,LW) if A.full else (106,762)          # visible picture = samples 114..753 after the start of horizontal sync
+HERE=os.path.dirname(os.path.abspath(__file__)); FB=1920*1080*2; LW,NL=(794,313) if A.pal else (773,263); STRIP=48; SND=48      # STRIP: everything below the picture; SND: the sound part of it
+X0,X1=(0,LW) if A.full else (126,782) if A.pal else (106,762)          # visible picture = samples 114..753 (PAL 134..773) after the start of horizontal sync
 W=X1-X0; H=2*NL
 import padview
 if not A.nopad: STRIP+=padview.PADH
@@ -56,6 +58,8 @@ PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
 LUT=np.load(os.path.join(HERE,'convlut.npy')).reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()      # R G B 0 as one number: looked up and stored in one go                    # build once with mklut.py
 _m=np.loadtxt(os.path.join(HERE,'..','data','convint.txt'))        # the card's conversion (see mklut.py), here as real numbers for the sound bytes
 CM=np.c_[_m[:9].reshape(3,3)/4096.0,[(_m[9]-2048)/4096.0,128+(_m[10]-2048)/4096.0,128+(_m[11]-2048)/4096.0]]; CI=np.linalg.inv(CM[:,:3]).astype(np.float32); CC=CM[:,3].astype(np.float32)
+import soundrate
+if A.pal: soundrate.PCLK=49656530/4                                         # PAL video clock, a sample every 4
 from soundrate import SpacingRate,Resampler,PCLK,bridge
 METER=SpacingRate(); npos=0; RES=Resampler()                                 # the game sets the sound rate: measured from the stream
 live=not A.file
@@ -137,7 +141,7 @@ if live:
     import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB),True]       # the sound repair (soundlive.c), if built
     TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
     if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
-    WOPT=(['tagged','area=%d,36,640,480'%(112-X0)]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
+    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
     def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
@@ -280,7 +284,7 @@ rowend=[]; hcand=hshown=None; hcount=0
 flat=np.zeros((2*NL+1)*LW,np.uint32); fields=flat[:2*NL*LW].view(np.uint8).reshape(2,NL,LW,4)[...,:3]; out=np.zeros((H+STRIP,W,3),np.uint8)
 VBL=np.zeros(2*NL+1,bool)                                                  # --flags: which lines are vertical blanking
 # lock state carried from one captured frame to the next
-prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False
+prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False; swi=0                                  # swi: pieces in a row with lines of the other standard
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
 R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=idle=0.0; behind=caught=waitmax=0
 if live:
@@ -386,13 +390,26 @@ while True:
         rows=np.empty(len(st)+1,np.int32); flds=np.empty(len(st)+1,np.int8); rows[0]=row; flds[0]=fld
         v49=(lv[st]==49).tolist(); sp=np.diff(st); nlines+=len(sp); ok=int((sp==LW).sum()); badlines+=len(sp)-ok
         if live and ok>=100//(A.raw or 1): alive[0]=max(alive[0],time.time())
+        if live and not (A.exact or A.pipe or A.flags or A.usb or A.wav):      # the other television standard for a second: start again set up for that one
+            oth=int((sp==(773 if A.pal else 794)).sum()); swi=swi+1 if oth>50//(A.raw or 1) and oth>4*ok else 0
+            if swi>=60*(A.raw or 1):
+                print('%.1f s: %s lines: starting again for %s'%(time.time()-t0,*(('NTSC','NTSC') if A.pal else ('PAL','PAL'))),file=sys.stderr,flush=True)
+                for p in (grab,vid,aud):
+                    if p:
+                        p.terminate()
+                        try: p.wait(3)
+                        except subprocess.TimeoutExpired: p.kill()
+                os.execv(sys.executable,[sys.executable,os.path.abspath(sys.argv[0])]+[a for a in sys.argv[1:] if a!='--pal']+([] if A.pal else ['--pal']))
+        more=np.zeros(len(st),int)
+        if A.pal and len(st): more=np.clip(np.rint(np.r_[st[0]+col0,sp]/LW).astype(int)-1,0,2)       # a line start that isn't seen (PAL: one in vertical sync) still counts
         for j in range(len(st)):
+            row+=int(more[j])
             if v49[j] and not prev49:                                    # first vertical-sync line: a new field starts here
                 flen=row+1; nfields+=1
-                if flen in (262,263):
+                if flen in (NL-1,NL):
                     lens.append(flen); del lens[:-8]
-                    inter=262 in lens                                    # 240p fields are always 263 lines; 480i alternates 263 / 262
-                    fld=(1 if flen==263 else 0)^(1 if A.swap else 0) if inter else 0
+                    inter=NL-1 in lens                                    # 240p fields are always 263 lines; 480i alternates 263 / 262
+                    fld=(1 if flen==NL else 0)^(1 if A.swap else 0) if inter else 0
                 else: badfields+=1
                 row=0
             else: row+=1

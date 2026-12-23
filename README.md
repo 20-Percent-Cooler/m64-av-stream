@@ -53,7 +53,7 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/rawgrab.swift` | grab the card's uncompressed 4:2:2 format to a file or a pipe (ffmpeg on macOS cannot select it) |
 | `tools/modegrab.py` | grab N frames in a given card mode, then put the card back |
 | `tools/verify240p.py` | **print the timings from grabs**: samples per line, lines per frame, frame length, header, flags, sound rate |
-| `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, full colour, sound; `--full` shows the whole line, `--flags` colours it by sync flags; `--file` / `--png` make a still from a grab |
+| `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, NTSC and PAL (it changes over by itself), full colour, sound; `--full` shows the whole line, `--flags` colours it by sync flags; `--file` / `--png` make a still from a grab |
 | `tools/avview5.py` | live viewer for the card's exact full-colour mode (0xF030 = 0x00): exact picture, exact right sound channel in both ears. 240p NTSC only; `avview4.py` does 480i |
 | `tools/exactlock.py` | what `avview5.py` uses to place every sample by counting, as that mode has no tags or sync flags |
 | `tools/sounddec.py` | the quick sound decoder for the card's converting mode, used by `avview4.py` when `soundlive` isn't built and with `--file`. Both channels are approximate: against a clean soundtrack put through the card's formula about 13 % of the right samples and 31 % of the left were wrong, mostly by one step of 256 or a few, heard as static (`avview4.py --mono` plays the right in both ears) |
