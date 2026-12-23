@@ -56,7 +56,7 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, full colour, sound; `--full` shows the whole line, `--flags` colours it by sync flags; `--file` / `--png` make a still from a grab |
 | `tools/avview5.py` | live viewer for the card's exact full-colour mode (0xF030 = 0x00): exact picture, exact right sound channel in both ears. 240p NTSC only; `avview4.py` does 480i |
 | `tools/exactlock.py` | what `avview5.py` uses to place every sample by counting, as that mode has no tags or sync flags |
-| `tools/sounddec.py` | the sound decoder `avview4.py` uses in the card's converting mode: right channel close to exact, left approximate (`--mono` plays the right in both ears) |
+| `tools/sounddec.py` | the quick sound decoder for the card's converting mode, used by `avview4.py` when `soundlive` isn't built and with `--file`. Both channels are approximate: against a clean soundtrack put through the card's formula about 13 % of the right samples and 31 % of the left were wrong, mostly by one step of 256 or a few, heard as static (`avview4.py --mono` plays the right in both ears) |
 | `tools/padview.py` | reads the four controllers' buttons from the header for `avview4.py` and draws them |
 | `tools/headrec.py` | records the exact header bytes over time, e.g. while buttons are pressed |
 | `tools/viewwin.swift` | plain video window for `avview4.py` that ignores plain keys; its menu Picture switches a CRT look on and off, drawn on the graphics chip (`avview4.py --crt` starts with it; recordings stay unfiltered), its menu Sound switches the left side, the right side and the sound repair on and off (build: see its first lines; without it ffplay is used) |
