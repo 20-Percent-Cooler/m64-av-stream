@@ -10,15 +10,16 @@ SPDX-License-Identifier: GPL-3.0-or-later"""
 import sys,os,argparse,subprocess,threading,wave,tempfile,time,numpy as np
 ap=argparse.ArgumentParser(); ap.add_argument('src'); ap.add_argument('out')
 ap.add_argument('--start',type=float,default=0,help='seconds into the recording'); ap.add_argument('--end',type=float,default=1e9)
-ap.add_argument('--mono',action='store_true',help='the right channel on both sides (the left one is approximate in this card mode)')
+ap.add_argument('--mono',action='store_true',help='the right channel on both sides (this card mode loses part of the sound; soundfix.py puts the right one back better than the left)')
+ap.add_argument('--picture',metavar='MP4',help='only the sound is made anew; the picture is copied from this file (an earlier one with the same --start and --end)')
 ap.add_argument('--mbps',type=float,default=50); ap.add_argument('--small',action='store_true',help='a quick 640 x 480 copy, to find the cuts')
 A=ap.parse_args(); HERE=os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0,HERE)
-from sounddec import SoundDecoder
+from soundfix import fix
 from soundrate import PCLK
 LW,NL=773,263; FF='/opt/homebrew/bin/ffmpeg'
 if not os.path.exists(FF): FF='ffmpeg'
 LUT=np.load(HERE+'/convlut.npy').reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()
-DEC=SoundDecoder(np.loadtxt(HERE+'/../data/convint.txt'))
+CONV=np.loadtxt(HERE+'/../data/convint.txt').ravel()
 
 def pieces():
     with open(A.src,'rb') as f:
@@ -30,7 +31,7 @@ def pieces():
             if h[1]==0: yield np.frombuffer(b,np.uint8).reshape(-1,4)
 
 def decode(sound,pics):
-    """yields ('field', time, 480i?, which field, picture) and ('sound', the time each sample came, samples); without pics the pictures are None"""
+    """yields ('field', time, 480i?, which field, picture) and ('sound', the time each sample came, their bytes); without pics the pictures are None"""
     flat=np.zeros((NL+1)*LW,np.uint32); prevL=38; col0=row=0; prev49=False; pos=0; lens=[]; good=False; hdr=0
     for g in pieces():
         y=g[:,2]; kind=np.where(y>110,2,np.where(y>=54,1,0))
@@ -41,7 +42,7 @@ def decode(sound,pics):
         for h in np.nonzero(y==50)[0]: kind[max(0,h-5):h+1]=2
         am=kind==1; pm=kind==0; q=g[pm]; lv=q[:,2].astype(np.int16); m=len(lv)
         if sound and am.any():
-            a=g[am]; Ls,Rs=DEC.decode(a[:,0],a[:,1],a[:,3],a[:,2]); yield 'sound',(pos+np.cumsum(pm)[am])/PCLK,np.c_[Rs if A.mono else Ls,Rs].astype('<i2')
+            yield 'sound',(pos+np.cumsum(pm)[am])/PCLK,g[am]
         if not m: continue
         if pics: px=LUT.take((q[:,0].astype(np.int64)<<16)|(q[:,1].astype(np.int64)<<8)|q[:,3])
         sm=lv>=47; sm[1:]&=lv[:-1]<45; sm[0]&=prevL<45; st=np.nonzero(sm)[0].tolist()+[m]; a=0
@@ -75,7 +76,7 @@ if dur<=0: sys.exit('nothing between --start and --end')
 # sent; 10,739 with one channel at 0), so the places without a sample are zeros.
 rate=gaps=0; pcm=np.zeros((int(dur*48000),2),'<i2')
 if snd:
-    T=np.concatenate([t for t,_ in snd]); S=np.concatenate([b for _,b in snd]); d=np.diff(T); med=np.median(d[d>0]) if (d>0).any() else 0
+    T=np.concatenate([t for t,_ in snd]); S=fix(CONV,np.concatenate([b for _,b in snd]),A.mono); d=np.diff(T); med=np.median(d[d>0]) if (d>0).any() else 0
     if len(T)>1000 and med:
         cut=np.nonzero(d>3*med)[0]; a=np.r_[0,cut+1]; b=np.r_[cut,len(T)-1]; long=b-a>200                # unbroken stretches: samples / time = the rate
         if long.any(): rate=float((b-a)[long].sum()/(T[b]-T[a])[long].sum())
@@ -88,6 +89,9 @@ if snd:
         t=(start+np.arange(len(pcm))/48000)*rate; pcm=np.c_[np.interp(t,X,Y[:,0],0,0),np.interp(t,X,Y[:,1],0,0)]; pcm=np.rint(pcm).astype('<i2')
 wav=tempfile.NamedTemporaryFile(suffix='.wav',delete=False).name
 w=wave.open(wav,'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(pcm.tobytes()); w.close()
+if A.picture:
+    rc=subprocess.call([FF,'-hide_banner','-loglevel','error','-y','-i',A.picture,'-i',wav,'-map','0:v','-map','1:a','-c:v','copy','-tag:v','hvc1','-c:a','aac','-b:a','384k','-movflags','+faststart',A.out])
+    os.unlink(wav); print('%s: %.1f s, picture copied, sound %.0f/s, made in %.0f s, exit %d'%(A.out,dur,rate,time.time()-t0,rc)); sys.exit(rc)
 vf='format=rgb24,'+('scale=640:480:flags=bicubic' if A.small else 'scale=2560:1920:flags=neighbor,scale=2880:2160:flags=bilinear')+':out_color_matrix=bt709:out_range=tv,format=%s,setsar=1'%('yuv420p')
 enc=subprocess.Popen([FF,'-hide_banner','-loglevel','error','-y','-f','rawvideo','-pixel_format','rgb0','-video_size','640x480','-framerate','%d/%d'%FPS,'-i','-','-i',wav,'-map','0:v','-map','1:a','-vf',vf,
     '-c:v','hevc_videotoolbox','-b:v','%dk'%(3000 if A.small else A.mbps*1000),'-g','120','-tag:v','hvc1','-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-color_range','tv',
