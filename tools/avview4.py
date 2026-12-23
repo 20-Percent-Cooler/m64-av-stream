@@ -67,9 +67,10 @@ if live:
             try: setcard(0x00,0x04)
             except Exception as x: print('card not set up: %s'%x,file=sys.stderr,flush=True)
     # Are the controls handed over (header entry A4, A blue = 01)? This card mode reads 01 as 00, so the card goes to the exact mode
-    # (0xF030 = 04) for a moment: after left + right shoulder + Z + Start were held, at the start, and when the signal comes back.
+    # (0xF030 = 04) for a moment: while left + right shoulder + Z + Start are held, at the start, and when the signal comes back.
     # The frame loop holds the last picture meanwhile. peek[0]: 0 no, 1 exact mode asked for, 2 going back; hand[0]: None = not known.
-    peek=[0]; hand=[None]; seen=threading.Event(); four=[0.0,0.0]; due=[time.time()+4.5]; tries=[0]
+    peek=[0]; hand=[None]; seen=threading.Event(); four=[0.0,0.0,False,None];     # four: held since, last seen, checked during this hold, state before it
+    due=[time.time()+4.5]; tries=[0]
     def look():
         t=time.time(); old=hand[0]; seen.clear(); peek[0]=1
         with clock_:
@@ -212,11 +213,12 @@ while True:
             pad=q; padt=time.time()
             if live:
                 if any(p and p[0]&0x20 and p[1]&0x30==0x30 and (p[0]&0x10 or p[1]&0x80) for p in q[:4]):      # all four held
-                    if padt-four[1]>0.15: four[0]=padt
+                    if padt-four[1]>(0.4 if four[2] else 0.15): four[0]=padt; four[2]=False; four[3]=hand[0]      # (a check itself takes 0.1 s)
                     four[1]=padt
-                elif four[1] and padt-four[1]>0.15:                         # let go
-                    if four[1]-four[0]>=0.6: due[0]=padt
-                    four[1]=0.0
+                    if not four[2] and padt-four[0]>=1.02: four[2]=True; due[0]=padt      # it flips 1.01-1.02 s into the hold, still held (measured)
+                elif four[1] and padt-four[1]>0.15:                         # let go: look again if nothing was seen to change
+                    if four[1]-four[0]>=0.6 and (not four[2] or hand[0]==four[3]): due[0]=padt
+                    four[1]=0.0; four[2]=False
             if A.data: hraw=(np.rint((np.c_[ya[h-5:h+1],cb[h-5:h+1],cr[h-5:h+1]]-CC)@CI.T).astype(int),y1[h-5:h+1].tolist(),np.c_[ya[h-5:h+1],cb[h-5:h+1],cr[h-5:h+1]].tolist())
         lvl6=y1[h-5:h+1].tolist(); q=np.c_[ya[h-5:h+1],cb[h-5:h+1],cr[h-5:h+1]]; a=np.rint((q-CC)@CI.T).astype(int)       # A red, green, blue, to about +-2
         key=(tuple(lvl6),q.tobytes())

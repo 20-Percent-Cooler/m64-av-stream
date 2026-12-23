@@ -299,12 +299,14 @@ Six entries, tags A0 A1 A2 A3 A4 A8 (all six bytes read with `tools/hdrdump.py`,
   packets the capture card keeps (picture format, audio format) did not change with that stick either. The card may ignore packets of
   other kinds, so those are not ruled out.
 - **A4's A blue = 01 while the controls are handed over.** Holding L + R + Z + Start for about 1 second turns it on, and holding
-  them for 1 second again turns it off (0.98 s and 1.01 s, one time each). While it is on, neither the game nor the console's own
+  them for 1 second again turns it off. It changes while they are still held, 1.01 to 1.02 s after the press (five holds, read frame by frame),
+  and only once per hold (tried up to 3.5 s). While it is on, neither the game nor the console's own
   menu reacts to the buttons, but A0 still carries them: presumably for the AV adapter to use. Opening the console's own menu (Start + Z)
   does not set it.
   It works from a wired and from a wireless controller in port 1. From port 2 (wired) it
-  did not, in four tries of 0.7 to 1.3 s. The stick is not sent in this state either (port 1, four directions, all six
-  bytes). In the card's converting mode 01 and 00 read the same here, so the mark needs one of the exact modes.
+  did not, in four tries of 0.7 to 1.3 s. The buttons keep
+  their bits in this state, and the stick is not sent either: with a still picture, no value anywhere in the frame, picture entries
+  included, followed it (port 2, four directions; on port 1 the header and everything outside the picture). In the card's converting mode 01 and 00 read the same here, so the mark needs one of the exact modes.
 - **A8 is most likely the N64's line length.** A green and A blue as one 16-bit number (the order the right sound
   sample uses) are 0x0C16 = 3,094: the video clocks in an NTSC line (the N64's horizontal sync register holds 3,093,
   one less). A red = 4 is then the clocks per picture sample. 3,094 / 4 = 773.5, and the stream carries 773 samples a
