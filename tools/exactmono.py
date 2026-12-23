@@ -3,15 +3,16 @@ A sound entry there is right high, right low, 0, left high. With the same sound 
 last byte is one of the few sync flag values: so every sound entry is known for certain but the even ones whose high byte is 0 or a flag
 value: they can look like a picture sample. Those are looked for where a sound is due (one every 74.25 MHz / rate slot-times). Where nothing is found
 the console sent nothing: it doesn't send a sample equal to the one before (no two neighbours the same among 44,000 pairs, where chance gives
-250). So those are the sample before, repeated.      SPDX-License-Identifier: GPL-3.0-or-later"""
+250). So those are the sample before, repeated; or a 0, which looks like an empty slot here: whichever fits the samples around it.      SPDX-License-Identifier: GPL-3.0-or-later"""
 import numpy as np
-FT=1237500; VCLK=48681812
+FT=1237500; BLANK=45*1100; LAG=54813                                      # slot-times: a frame, its blank rows, how far behind the queue after them starts (measured)
+VCLK=48681812
 FLAG=np.zeros(256,bool); FLAG[[f|x for f in (0,2,4,6,0xA,0xE,0x24,0x26,0x4A,0x4E,0x54,0x56,0x5E,0x16,0x12,0x42) for x in (0,1)]]=True
 s16=lambda h,l:((h.astype(np.int32)<<8|l)^0x8000)-0x8000
 slott=lambda s:(s//960)*1100+s%960
 class ExactMono:
     TOP=16*960                                                             # above: what piled up in the blank rows follows without its timing
-    def __init__(self): self.N=None; self.buf=[]; self.fr=0; self.base=None; self.next=None; self.tail=np.zeros(2,np.int32); self.st=dict(sure=0,placed=0,unsent=0,frames=0,twins=1.0,lost=0)
+    def __init__(self): self.N=None; self.buf=[]; self.fr=0; self.next=None; self.tail=np.zeros(2,np.int32); self.st=dict(sure=0,placed=0,unsent=0,frames=0,twins=1.0,lost=0)
     def sure(self,g):
         w=g.view('<u4').ravel() if g.flags.c_contiguous else np.ascontiguousarray(g).view('<u4').ravel()
         self.used=s=np.flatnonzero(w); v=w[s]; same=(v&255)==(v>>24); z=(v&0xFF0000)==0; odd=(v&0x01000101)!=0; n=int(np.count_nonzero(odd&z))
@@ -23,52 +24,57 @@ class ExactMono:
         n=np.arange(1000,6200); best=[abs(np.exp(2j*np.pi*t[:4000]*(VCLK/x/74.25e6)).mean()) for x in n]; m=max(best)
         if m<.5: return None
         return int(n[np.nonzero(np.array(best)>.93*m)[0][-1]])
+    def number(self,s,per,ph):
+        """the numbers of the sounds in slots s. On time: one a period. What came in during the 45 blank rows follows at the top without a gap, one sound
+        every st slots, until it has caught up; the first 600 or so slots still belong to the frame before. Off by 0.16 at most in a recording."""
+        st=self.N*773/3094+1; t=slott(s); q=np.minimum(s*per/st-LAG,t)/per-ph; e=(t-BLANK)/per-ph
+        return np.rint(np.where((s<600)|((s<950)&(np.abs(e-np.rint(e))<np.abs(q-np.rint(q)))),e,q)).astype(np.int64)
+    def place(self,k,per,ph):
+        """the other way: about where sound k is"""
+        st=self.N*773/3094+1; d=(k+ph)*per; t=np.maximum(d,0); on=(t//1100)*960+np.minimum(t%1100,959); q=(d+LAG)*st/per; e=d+BLANK
+        return np.where(d<0,np.where(e<600,np.maximum(e,0),q),np.maximum(on,q))
     def frame(self,g):
         """one new HDMI frame (slots x 4 bytes) -> samples (int16), the slots they were in"""
         s=self.sure(g); t=slott(s); none=np.zeros(0,np.int16),s; self.st['frames']+=1
         if self.N is None:
             self.buf.append((t+self.fr*FT)[s>=self.TOP]); self.fr+=1
             if len(self.buf)<8: return none
-            x=np.concatenate(self.buf); self.buf=[]; self.fr=0; self.N=self.find(x) if len(x)>400 else None; self.base=None; return none
+            x=np.concatenate(self.buf); self.buf=[]; self.fr=0; self.N=self.find(x) if len(x)>400 else None; self.next=None; return none
         per=74.25e6*self.N/VCLK; on=s>=self.TOP
-        if on.sum()<8: self.base=None if self.base is None else (self.base-FT/per)%1; self.next=None; return none
+        if on.sum()<8: self.next=None; return none
         ph=np.angle(np.exp(2j*np.pi*t[on]/per).mean())/(2*np.pi)%1                                    # sound k of this frame is due at (k + ph) periods
-        k=np.rint(t[on]/per-ph).astype(np.int64)
-        if (np.abs(t[on]/per-ph-k)>.3).mean()>.1: self.N=None; self.next=None; return none            # another rate
+        if (np.abs(t[on]/per-ph-np.rint(t[on]/per-ph))>.3).mean()>.1: self.N=None; self.next=None; return none      # another rate
         # numbers go on from the last frame: next = the number, in this frame's counting, of the first one not given out yet
-        if self.next is not None:
-            n0=self.next-FT/per+(self.ph-ph); self.lost=0; first=int(np.rint(n0))
-        else: first=int(k[0])
-        self.ph=ph; top=s[~on]; sk=s[on]; kt=np.zeros(0,np.int64)
-        if len(top):                                                      # the piled-up ones: about 383 slots each, up to the first on time
-            step=self.N*773/3094+2.5; kt=np.zeros(len(top),np.int64); q=float(sk[0]); kq=int(k[0])
-            tt=t[~on]/per-ph; tq=float(t[on][0]/per-ph)                    # when each came, in sounds; never sent before it exists
-            for i in range(len(top)-1,-1,-1):                              # from the first one on time upwards
-                late=int(np.floor(tt[i]+.3))
-                if tq-kq>.45: kk=kq-max(1,int(np.rint((q-top[i])/step)))   # the one below it was still waiting in the queue: the distance in slots counts
-                elif abs(tt[i]-np.rint(tt[i]))<.3 and q-top[i]>1500: kk=int(np.rint(tt[i]))      # both on time: the clock counts
-                else: kk=kq-1
-                kk=min(kk,late,kq-1); kt[i]=kk; q=float(top[i]); kq=kk; tq=float(tt[i])
-        ks=np.r_[kt,k]; ss=np.r_[top,sk]; keep=np.r_[True,np.diff(ks)>0]&(ks>=first); ks,ss=ks[keep],ss[keep]
-        end=int(ks[-1]) if len(ks) else first-1; n=end-first+1                      # up to the last certain one; what comes after it goes with the next frame
-        self.next=end+1
-        if n<=0 or n>5000: return none
+        end=int(np.floor((FT-BLANK)/per-ph-.15)); first=int(np.rint(self.next-FT/per+(self.ph-ph))) if self.next is not None else int(self.number(s[:1],per,ph)[0]); self.ph=ph
+        ks=self.number(s,per,ph); keep=np.r_[True,np.diff(ks)>0]&(ks>=first); ks,ss=ks[keep],s[keep]
+        end=max(end,int(ks[-1])) if len(ks) else end; n=end-first+1; self.next=end+1
+        if n<=0 or n>5000 or not len(ks): return none
         out=np.zeros(n,np.int32); have=np.zeros(n,bool); out[ks-first]=s16(g[ss,0],g[ss,1]); have[ks-first]=True; self.st['sure']+=len(ks); add=[]
         miss=np.nonzero(~have)[0]
         if len(miss):
-            i=ks-first; gone=[]; est=np.interp(miss,i,out[i]); at=np.interp(miss+first,ks,ss)
-            for m,e,q in zip(miss.tolist(),est.tolist(),at.tolist()):
-                if m<i[0]: self.st['unsent']+=1; gone.append(m); continue
-                z=int(np.searchsorted(i,m)); a,b=int(ss[z-1])+300,int(ss[z])-300; r=900 if q>self.TOP else 200
+            x=np.r_[self.tail,out]; hv=np.r_[True,True,have]; i=np.nonzero(hv)[0]; m2=miss+2; at=self.place(miss+first,per,ph)      # x: with the last two of the frame before
+            z=np.searchsorted(i,m2); c0=np.clip(z-2,0,max(len(i)-4,0)); near=np.abs(np.diff(x[i])); est=np.interp(m2,i,x[i])
+            if len(i)>=4:                                                 # what the curve through the two known ones on each side says
+                q=i[c0[:,None]+np.arange(4)]; val=x[q].astype(float); u=m2[:,None]-q; w=np.ones(q.shape)
+                for j in range(4):
+                    for l in range(4):
+                        if l!=j: w[:,j]*=u[:,l]/(q[:,j]-q[:,l])
+                cub=(w*val).sum(1); ok=(q[:,3]-q[:,0]<=8)&(z>=2)&(z<=len(i)-2); est=np.where(ok,np.clip(cub,val.min(1)-np.ptp(val,1)/2,val.max(1)+np.ptp(val,1)/2),est)
+            step=np.array([near[max(k-4,0):k+4].max(initial=0) for k in z.tolist()])                 # how fast the sound moves here
+            for m,e,q,d in zip(miss.tolist(),est.tolist(),at.tolist(),step.tolist()):
+                z=int(np.searchsorted(ks-first,m)); a=int(ss[z-1])+300 if z else 1; b=int(ss[z])-300 if z<len(ss) else len(g)-1; r=450 if q>20*960 else 1500 if q>10*960 or q<950 else 120
                 w=np.arange(max(a,int(q)-r),min(b,int(q)+r+1)); c=g[w].astype(np.int32)
-                ok=(c[:,0]==c[:,3])&(c[:,2]==0)&((c[:,1]>0)|(c[:,0]>0)); w=w[ok]; c=c[ok]
+                ok=(c[:,0]==c[:,3])&(c[:,2]==0)&((c[:,1]>0)|(c[:,0]>0)); w=w[ok]; c=c[ok]; p=int(x[m+1])
+                # not sent, so the same as the one before, or 0 (that looks like an empty slot): whichever is nearer to the curve
+                v0,cost=(0,abs(e)+4) if abs(e)+4<abs(p-e) else (p,abs(p-e)); at0=-1
                 if len(w):
-                    p,nx=g[w-1].astype(np.int32),g[w+1].astype(np.int32); alike=np.minimum(np.abs(c-p).max(1),np.abs(c-nx).max(1)); odd=np.where((p[:,3]!=0)&(nx[:,3]!=0),0,np.where(alike<=6,500,0))
-                    v=s16(c[:,0],c[:,1]); odd[c[:,0]>0]=0; sc=np.abs(v-e)+odd; j=int(sc.argmin())
-                    if sc[j]<300+.5*abs(e): out[m]=v[j]; add.append(int(w[j])); self.st['placed']+=1; continue
-                self.st['unsent']+=1; gone.append(m)
-            if gone:                                                      # not sent: the same as the one before
-                v=np.ones(n+2,bool); v[np.array(gone)+2]=False; x=np.r_[self.tail,out]; out=x[np.maximum.accumulate(np.where(v,np.arange(n+2),0))][2:]      # with the last two of the frame before
+                    pv,nx=g[w-1].astype(np.int32),g[w+1].astype(np.int32); alike=np.minimum(np.abs(c-pv).max(1),np.abs(c-nx).max(1)); like=(c[:,0]==0)&((pv[:,3]==0)|(nx[:,3]==0))&(alike<=6)
+                    v=s16(c[:,0],c[:,1]); sc=np.abs(v-e)+np.where(like,30+.25*d,0); j=int(sc.argmin())      # like: may be a dark picture sample
+                    if sc[j]<(cost if like[j] else 40+1.5*d if r==1500 else max(300+.5*abs(e),1.5*d)): v0=int(v[j]); at0=int(w[j])
+                x[m+2]=v0
+                if at0>=0: add.append(at0); self.st['placed']+=1
+                else: self.st['unsent']+=1
+            out=x[2:]
         self.tail=np.r_[self.tail,out][-2:]
         return np.clip(out,-32768,32767).astype(np.int16),np.r_[ss,np.array(add,np.int64)]
 def picture(g,snd,s):

@@ -324,6 +324,7 @@ while True:
         elif due[0] and not A.exact and now>=due[0] and not lost[0] and not rec[0]: due[0]=0; threading.Thread(target=look,daemon=True).start()
     if A.exact:
         gx=g.reshape(-1,4); had=EX.N; xs,xat=EX.frame(gx); xslot,xlv,xpx=exactmono.picture(gx,xat,EX.used); METER.rate=EX.rate() or METER.rate
+        if len(xat)>200 and not A.file: alive[0]=time.time()                  # a dark scene has no lines to find in this mode; the sound says the signal is there
         if EX.N!=had: print('sound rate: %s'%('%.0f samples/s, exact'%EX.rate() if EX.N else 'looking for it again'),file=sys.stderr,flush=True)
         if EX.st['frames']%300==0: print('exact sound: %s%s'%(', '.join('%s %d'%(k,v) for k,v in EX.st.items() if k!='twins'),'' if EX.st['twins']>.9 else '; THE TWO SIDES DIFFER: set the game to mono'),file=sys.stderr,flush=True)
         if live and len(xs):
