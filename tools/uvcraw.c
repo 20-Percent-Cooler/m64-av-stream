@@ -42,6 +42,12 @@
  *                        and print the figures every 5 s (off by default: no clock reads in the data path, so it
  *                        can be compared on / off)
  *   --tlog FILE          with --stamps: one line per piece (piece, arrival s, out s, backlog bytes)
+ *   --flog FILE          timing study: a line per USB frame (arrival, repeat or not) and per decoded field (where it starts)
+ *   --from FILE          with --decode: decode a saved grab (whole frames, as -o writes them) instead of the card
+ *   --lut FILE           the colour table for --decode (default: convlut.npy beside the program; mklut.py builds it)
+ *   --conv FILE          the card's conversion numbers for --decode (default: ../data/convint.txt)
+ *
+ * Run as root, it writes only to FIFOs and /dev/null, so that a wrong file name can't overwrite anything.
  *
  * The card sends a few frames twice a second; those are dropped (the first 64 KB of each frame are compared with
  * the last frame's). USB is never held up by a slow reader: payloads go into a ring buffer; more than 2 MB
@@ -61,6 +67,7 @@
 #include <time.h>
 #include <math.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 #define VID 0x345F
 #define PID 0x2131
@@ -79,6 +86,14 @@ static int gLastFid = -1;
 static size_t gLag = 2u << 20;     /* --backlog */
 static volatile int gCmd;           /* --ctl: 1 exact, 2 conv, 3 setup; done by the main loop */
 static long long gLimit = -1;
+
+/* as root (needed to take the card from macOS): FIFOs and /dev/null only, never a file that a wrong name would overwrite */
+static int pathOk(const char *path) {
+    struct stat st;
+    if (!path || geteuid() != 0 || !strcmp(path, "/dev/null") || (!stat(path, &st) && S_ISFIFO(st.st_mode))) return 1;
+    fprintf(stderr, "uvcraw: %s: running as root, only an existing FIFO or /dev/null is allowed here\n", path);
+    return 0;
+}
 
 static void onsig(int s) { (void)s; gStop = 1; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -219,7 +234,7 @@ static void data(const unsigned char *p, size_t n) {
     if (n && !gDropFrame) put(p, n);
 }
 
-/* --ctl: the commands on standard input */
+/* --ctl: the commands, from a FIFO or standard input */
 static void *control(void *a) {
     char l[64]; FILE *f = a;
     while (fgets(l, sizeof l, f)) {
@@ -683,9 +698,11 @@ static void closeCard(int keep) {
 
 
 static void usage(void) {
-    fprintf(stderr, "usage: uvcraw [--info] [--card tag|conv|off] [--name TEXT] [--keep] [-f FORMAT] [-r FRAME] [-n BYTES]\n"
-                    "              [--mark] [-o FILE]                                   raw payload bytes\n"
-                    "              --decode --pipe P [--apipe A] [--mono] [-k K] [--stamps] [--tlog FILE]   decoded M64 stream\n");
+    fprintf(stderr, "usage: uvcraw [--info] [--card tag|conv|plain|off] [--name TEXT] [--keep] [-f FORMAT] [-r FRAME] [-n BYTES] [--xfers N]\n"
+                    "              [--mark] [--all] [--serve] [--backlog MB] [--ctl FIFO] [-o FILE]     raw payload bytes\n"
+                    "              --decode --pipe P [--apipe A] [--mono] [-k K] [--rows] [--serve]     decoded M64 stream\n"
+                    "              [--stamps] [--tlog FILE] [--flog FILE] [--from FILE] [--lut FILE] [--conv FILE]\n"
+                    "every option is explained at the top of uvcraw.c\n");
 }
 
 int main(int argc, char **argv) {
@@ -705,7 +722,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rows")) gRows = 1;
         else if (!strcmp(argv[i], "--all")) gAll = 1;
         else if (!strcmp(argv[i], "--xfers") && i + 1 < argc) { gNx = atoi(argv[++i]); if (gNx < 1 || gNx > MAXXFER) { fprintf(stderr, "uvcraw: --xfers 1..%d\n", MAXXFER); return 2; } }
-        else if (!strcmp(argv[i], "--flog") && i + 1 < argc) { gFlog = fopen(argv[++i], "w"); if (!gFlog) { perror(argv[i]); return 1; } }
+        else if (!strcmp(argv[i], "--flog") && i + 1 < argc) { if (!pathOk(argv[++i])) return 2; gFlog = fopen(argv[i], "w"); if (!gFlog) { perror(argv[i]); return 1; } }
         else if (!strcmp(argv[i], "--serve")) { gServe = 1; keep = 1; }
         else if (!strcmp(argv[i], "--mono")) gMono = 1;
         else if (!strcmp(argv[i], "--card") && i + 1 < argc) card = argv[++i];
@@ -723,6 +740,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) from = argv[++i];
         else { usage(); return 2; }
     }
+    if (!pathOk(out) || !pathOk(gPipe) || !pathOk(gApipe) || !pathOk(gTlog) || (ctl && strcmp(ctl, "-") && !pathOk(ctl))) return 2;
     if (gDecode && !gPipe) { fprintf(stderr, "uvcraw: --decode needs --pipe\n"); return 2; }
     if (gTlog && !gStamps) { fprintf(stderr, "uvcraw: --tlog needs --stamps\n"); return 2; }
     if (gK < 1 || gK > 64) { fprintf(stderr, "uvcraw: -k 1..64\n"); return 2; }
