@@ -2,13 +2,14 @@
 // and mouse clicks (ffplay pauses on P, S or space and quits on Q or Esc, which looks like a frozen console), and never makes the
 // sender wait for the screen. Closing the window ends the program.
 // Menu "Picture": No Filter (command-1) or CRT Look (command-2): the N64's lines drawn as the soft glowing lines of a tube
-// television, on the graphics chip. Every screen dot gets the light that falls on its own area, so the lines stay even at any window size.
+// television, on the graphics chip; with "weave" also No Weave (command-5, on or off: the sender does it). Every screen dot gets the light that falls on its own area, so the lines stay even at any window size.
 // build: swiftc -O -swift-version 5 -o tools/viewwin tools/viewwin.swift
-// usage: viewwin WIDTH HEIGHT SCALE TITLE [crt] [tagged] [area=X,Y,W,H] [stats] [sound] [repair] [shot=OUT.png] < pictures
+// usage: viewwin WIDTH HEIGHT SCALE TITLE [crt] [tagged] [area=X,Y,W,H] [stats] [sound] [repair] [weave] [noweave] [shot=OUT.png] < pictures
 //   crt     start with the CRT look            area    the part that is the game's picture (default: all of it); the rest is never filtered
 //   tagged  one more byte after each picture: 0 don't filter this one, 1 240p (every line there twice), 2 480i. Without it: 1
 //   stats   with the CRT look, once a second on stderr: pictures that came, that were handed to the screen, and the time between (median, longest)
 //   sound   menu "Sound": Left Side (command-L) and Right Side (command-R) on or off; with "repair" also Repair (command-3) and Mono Trick (command-4: a better repair when both sides carry the same sound); each change is a line "sound LEFT RIGHT [REPAIR MONO]" (1 on, 0 off) on stdout for the sender to act on
+//   weave   menu "Picture": No Weave, on or off; each change is a line "noweave 1" or "noweave 0" on stdout. "noweave": it starts switched on
 //   shot    no window: the first picture as it would look at SCALE, saved, and done          viewwin --tagged: exit code 0 = knows all this
 // SPDX-License-Identifier: GPL-3.0-or-later
 import AppKit
@@ -167,15 +168,20 @@ final class Del: NSObject, NSWindowDelegate {
         i.state = i.state == .on ? .off : .on
         FileHandle.standardOutput.write(("sound " + ears.items.map { $0.state == .on ? "1" : "0" }.joined(separator: " ") + "\n").data(using: .utf8)!)
     }
+    @objc func weave(_ i: NSMenuItem) {
+        i.state = i.state == .on ? .off : .on
+        FileHandle.standardOutput.write("noweave \(i.state == .on ? 1 : 0)\n".data(using: .utf8)!)
+    }
     @objc func pick(_ i: NSMenuItem) { crt = i.tag == 1; tick(); show() }
 }
 let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Double(w) * k, height: Double(h) * k), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
 let view = View(frame: win.contentLayoutRect), del = Del()
 let menu = NSMenu(title: "Picture")
 for (i, t) in ["No Filter", "CRT Look"].enumerated() { let m = NSMenuItem(title: t, action: tube == nil && i == 1 ? nil : #selector(Del.pick(_:)), keyEquivalent: String(i + 1)); m.target = del; m.tag = i; menu.addItem(m) }
+if opt.contains("weave") { menu.addItem(.separator()); let m = NSMenuItem(title: "No Weave", action: #selector(Del.weave(_:)), keyEquivalent: "5"); m.target = del; m.tag = 5; m.state = opt.contains("noweave") ? .on : .off; menu.addItem(m) }
 let ears = NSMenu(title: "Sound")
 for (t, key) in [("Left Side", "l"), ("Right Side", "r")] + (opt.contains("repair") ? [("Repair", "3"), ("Mono Trick", "4")] : []) { let m = NSMenuItem(title: t, action: #selector(Del.ear(_:)), keyEquivalent: key); m.target = del; m.state = .on; ears.addItem(m) }
-func tick() { for m in menu.items { m.state = (m.tag == 1) == crt ? .on : .off } }
+func tick() { for m in menu.items.prefix(2) { m.state = (m.tag == 1) == crt ? .on : .off } }
 func show() {      // main thread: the last picture again, or a new one
     guard let (d, t) = last else { return }
     if crt, let tube = tube {

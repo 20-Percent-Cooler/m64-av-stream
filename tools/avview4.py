@@ -20,6 +20,7 @@ ap=argparse.ArgumentParser()
 ap.add_argument('--file'); ap.add_argument('--png'); ap.add_argument('--snap'); ap.add_argument('--snapevery',type=float,default=5,metavar='SEC'); ap.add_argument('--wav'); ap.add_argument('--mute',action='store_true')
 ap.add_argument('--mono',action='store_true',help='play the right channel in both ears (the left is approximate in this card mode and crackles)')
 ap.add_argument('--swap',action='store_true',help='480i: swap which field goes on the upper rows')
+ap.add_argument('--noweave',action='store_true',help='480i: start with No Weave: only the newest field, each line twice, instead of two fields woven together: no combing on what moves. Loses nothing when the M64\'s Forced Progressive is on (both fields carry the same lines), half the lines when it is off. The window\'s menu Picture (command-5) switches it at any time; snapshots follow it, recordings don\'t')
 ap.add_argument('--full',action='store_true',help='show the whole 773-sample line (sync and blanking included)')
 ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
 ap.add_argument('--apipe',metavar='PATH',help='write the decoded sound (s16le stereo, at the stream\'s own rate) to PATH, e.g. a FIFO a streamer reads; opened and written from its own thread, dropped if nobody reads it')
@@ -33,7 +34,7 @@ ap.add_argument('--pal',action='store_true',help='start set up for PAL: 794 samp
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
-A=ap.parse_args()
+A=ap.parse_args(); noweave=[A.noweave]
 if A.usb and not A.raw: A.raw=2
 if A.exact and A.raw: ap.error('--exact reads the card through the camera system: not with --raw / --usb')
 if A.pal and (A.exact or A.pipe or A.flags): ap.error('--pal: not with --exact, --pipe or --flags')
@@ -147,7 +148,7 @@ if live:
     import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB),True]       # the sound repair (soundlive.c), if built
     TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
     if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
-    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
+    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave']+(['noweave'] if A.noweave else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
     def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
@@ -194,6 +195,7 @@ if live:
     def listen():
         for l in vid.stdout:
             f=l.split()
+            if len(f)==2 and f[0]==b'noweave': noweave[0]=f[1]==b'1'; print('%.1f s: no weave: %s'%(time.time()-t0,'on' if noweave[0] else 'off'),file=sys.stderr,flush=True); continue
             if len(f)<3 or f[0]!=b'sound': continue
             ears[:]=[f[1]==b'1',f[2]==b'1']; repair[:]=[x==b'1' for x in (f[3:]+[b'0',b'0'])[:2]]; print('%.1f s: sound: left %s, right %s, repair %s, mono trick %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,*repair))),file=sys.stderr,flush=True)
     if vid.stdout: threading.Thread(target=listen,daemon=True).start()
@@ -449,8 +451,14 @@ while True:
     if live and A.raw:
         behind=behind+1 if pack[5]>1.5*FB//A.raw else 0; waitmax=max(waitmax,pack[5])
         if behind and behind%4: caught+=1; continue
-    # ---- compose: weave the two fields (480i) or show each line twice (240p)
-    if inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
+    # ---- compose: weave the two fields (480i) or show each line twice (240p; 480i with No Weave)
+    nw=inter and noweave[0]
+    if nw:      # the lines of the field coming in, below them those of the field before. Line j of the long field (263 lines) sits where line j-1 of the short one does
+        long=1 if A.swap else 0; at=min(max(row,0),NL)
+        if fld==long: k=at; one=(fields[long][:k],fields[1-long][max(k,1)-1:NL-1])
+        else: k=min(at+1,NL); one=(fields[1-long][:k-1],fields[long][k:NL])
+        out[2*(NL-len(one[1])):H:2]=one[1][:,X0:X1]; j=k-len(one[0]); out[:2*j]=0; out[2*j:2*k:2]=one[0][:,X0:X1]; out[1:H:2]=out[0:H:2]
+    elif inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
     else: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=out[0:H:2]
     sp_=out[H:H+SND]; sp_[:]=18; sp_[SND//4]=40; sp_[3*SND//4]=40
     for ch,(c0,colr) in ((R,(SND//4,(90,255,90))),(L_,(3*SND//4,(255,170,60)))):
@@ -479,7 +487,7 @@ while True:
             try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
             except BrokenPipeError: break
         if not lost[0]:
-            newest[0]=out.tobytes()+((b'\2' if inter else b'\1') if TAG else b''); fresh.set()
+            newest[0]=out.tobytes()+((b'\2' if inter and not nw else b'\1') if TAG else b''); fresh.set()
             if gone[0]: print('%.1f s: stopped: the window was closed (exit code %s)'%(time.time()-t0,vid.poll()),file=sys.stderr,flush=True); break
         now=time.time()
         if tw: gapmax=max(gapmax,now-tw)
