@@ -326,6 +326,7 @@ from sounddec import SoundDecoder
 DEC=SoundDecoder(_m)
 if A.exact: import exactmono; EX=exactmono.ExactMono()
 
+PY,PH=(48,576) if A.pal else (36,480); poff=pcand=pvote=0; nwas=False; TAG=live and TAG
 rowend=[]; hcand=hshown=None; hcount=0
 flat=np.zeros((2*NL+1)*LW,np.uint32); fields=flat[:2*NL*LW].view(np.uint8).reshape(2,NL,LW,4)[...,:3]; out=np.zeros((H+STRIP,W,3),np.uint8)
 VBL=np.zeros(2*NL+1,bool)                                                  # --flags: which lines are vertical blanking
@@ -515,6 +516,14 @@ while True:
     elif inter and fok: out[0:H:2]=fpic[0][:,X0:X1]; out[1:H:2]=fpic[1][:,X0:X1]
     elif inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
     else: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=out[0:H:2]
+    # Where the 480i picture sits: programs differ by a row or two from the usual place (row PY). Known when exactly a full
+    # picture's rows are lit, three looks in a row; dark edges leave it as it is. The window's full screen and CRT look follow it.
+    if nwas!=nw or not inter: nwas=nw; poff=pcand=pvote=0
+    if inter and TAG and nf%10==0:
+        lit=np.nonzero((out[:H,112-X0+16 if not A.pal else 24:-24:8].max(2)>16).mean(1)>.1)[0]
+        if len(lit) and lit[-1]-lit[0]+1==PH and abs(int(lit[0])-PY)<=6:
+            q=int(lit[0])-PY; pvote=pvote+1 if q==pcand else 1; pcand=q
+            if pvote>=3 and q!=poff: poff=q; print('picture: %+d rows from the usual place'%q,file=sys.stderr,flush=True)
     sp_=out[H:H+SND]; sp_[:]=18; sp_[SND//4]=40; sp_[3*SND//4]=40
     for ch,(c0,colr) in ((R,(SND//4,(90,255,90))),(L_,(3*SND//4,(255,170,60)))):
         xx=np.arange(W); v=ch[(xx*len(ch)//W)]; y=np.clip(c0-(v*(SND//4-1))//128,0,SND-1); sp_[y,xx]=colr
@@ -542,7 +551,7 @@ while True:
             try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
             except BrokenPipeError: break
         if not lost[0]:
-            newest[0]=out.tobytes()+((b'\2' if inter and not nw else b'\1') if TAG else b''); fresh.set()
+            newest[0]=out.tobytes()+(bytes([(2 if inter and not nw else 1)+(poff+8<<4 if poff else 0)]) if TAG else b''); fresh.set()
             if gone[0]: print('%.1f s: stopped: the window was closed (exit code %s)'%(time.time()-t0,vid.poll()),file=sys.stderr,flush=True); break
         now=time.time()
         if tw: gapmax=max(gapmax,now-tw)

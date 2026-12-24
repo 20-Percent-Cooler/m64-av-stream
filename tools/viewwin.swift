@@ -8,7 +8,7 @@
 // build: swiftc -O -swift-version 5 -o tools/viewwin tools/viewwin.swift
 // usage: viewwin WIDTH HEIGHT SCALE TITLE [crt] [tagged] [area=X,Y,W,H] [stats] [sound] [repair] [weave] [noweave] [film] [shot=OUT.png] [info=FD] [helpshot=OUT.png] [infoshot=OUT.png] < pictures
 //   crt     start with the CRT look            area    the part that is the game's picture (default: all of it); the rest is never filtered
-//   tagged  one more byte after each picture: 0 don't filter this one, 1 240p (every line there twice), 2 480i. Without it: 1
+//   tagged  one more byte after each picture: 0 don't filter this one, 1 240p (every line there twice), 2 480i; plus 16 x (8 + rows) when the game's picture sits that many rows below (above: less than 8) AREA. Without it: 1
 //   stats   with the CRT look, once a second on stderr: pictures that came, that were handed to the screen, and the time between (median, longest)
 //   sound   menu "Sound": Left Side (command-L) and Right Side (command-R) on or off; with "repair" also Repair (command-3) and Mono Trick (command-4: a better repair when both sides carry the same sound); each change is a line "sound LEFT RIGHT [REPAIR MONO]" (1 on, 0 off) on stdout for the sender to act on
 //   weave   menu "Picture": No Weave and Film Mode, on or off; each change is a line "noweave 1", "noweave 0", "film 1" or "film 0" on stdout. "noweave", "film": it starts switched on
@@ -106,8 +106,8 @@ final class Tube {      // the CRT look: a picture in, a drawn texture out
         lin = t1; g1 = t2; g2 = t3
         for _ in 0..<3 { guard let t = tex(.rgba8Unorm, w, h, .shaderRead) else { return nil }; src.append(t) }
     }
-    func draw(_ d: Data, _ tag: UInt8, to out: MTLTexture, only: Bool, then: (MTLCommandBuffer) -> Void) {
-        free.wait(); turn = (turn + 1) % 3; let t = src[turn]                 // a texture the graphics chip is not reading any more
+    func draw(_ d: Data, _ told: UInt8, to out: MTLTexture, only: Bool, then: (MTLCommandBuffer) -> Void) {
+        let tag = told & 15, down = rows(told); free.wait(); turn = (turn + 1) % 3; let t = src[turn]                 // a texture the graphics chip is not reading any more
         d.withUnsafeBytes { s in rgba.withUnsafeMutableBufferPointer { o in
             let p = s.bindMemory(to: UInt8.self).baseAddress!, r = o.baseAddress!; var i = 0, j = 0
             while j < w * h * 4 { r[j] = p[i]; r[j + 1] = p[i + 1]; r[j + 2] = p[i + 2]; i += 3; j += 4 }
@@ -115,8 +115,8 @@ final class Tube {      // the CRT look: a picture in, a drawn texture out
         t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: rgba, bytesPerRow: w * 4)
         var u = U(); let s = min(Float(out.width) / Float(w), Float(out.height) / Float(h))
         u.scale = s; u.src = [Float(w), Float(h)]; u.org = [((Float(out.width) - Float(w) * s) / 2).rounded(.down), ((Float(out.height) - Float(h) * s) / 2).rounded(.down)]
-        if only { let f = whole(out.width, out.height); u.only = 1; u.scale = Float(f.n); u.org = [Float(f.x - area[0] * f.n), Float(f.y - area[1] * f.n)] }
-        u.area = [Float(area[0]), Float(area[1]), Float(area[2]), Float(area[3])]; u.lines = Int32(tag == 2 ? area[3] : area[3] / 2); u.crt = tag == 0 ? 0 : 1
+        if only { let f = whole(out.width, out.height); u.only = 1; u.scale = Float(f.n); u.org = [Float(f.x - area[0] * f.n), Float(f.y - (area[1] + down) * f.n)] }
+        u.area = [Float(area[0]), Float(area[1] + down), Float(area[2]), Float(area[3])]; u.lines = Int32(tag == 2 ? area[3] : area[3] / 2); u.crt = tag == 0 ? 0 : 1
         let b = q.makeCommandBuffer()!; b.addCompletedHandler { [free] _ in free.signal() }
         if tag != 0 {
             let c = b.makeComputeCommandEncoder()!; c.setBytes(&u, length: MemoryLayout<U>.stride, index: 0)
@@ -133,6 +133,7 @@ final class Tube {      // the CRT look: a picture in, a drawn texture out
     }
 }
 
+func rows(_ t: UInt8) -> Int { t < 16 ? 0 : max(-area[1], min(h - area[1] - area[3], Int(t >> 4) - 8)) }      // how far the picture is from AREA
 let n = w * h * 3, srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 func next() -> (Data, UInt8)? {
     var d = Data(count: n), t: UInt8 = 1
@@ -244,8 +245,8 @@ func show() {      // main thread: the last picture again, or a new one
         tube.draw(d, t, to: o.texture, only: full) { $0.present(o) }
         if metal.isHidden { CATransaction.begin(); CATransaction.setDisableActions(true); metal.isHidden = false; CATransaction.commit() }
     } else {
-        _ = t; CATransaction.begin(); CATransaction.setDisableActions(true); let im = plain(d); metal.isHidden = true; pane.isHidden = !full
-        if full { view.layer!.contents = nil; pane.contents = im.cropping(to: CGRect(x: area[0], y: area[1], width: area[2], height: area[3])) } else { view.layer!.contents = im }; CATransaction.commit()
+        CATransaction.begin(); CATransaction.setDisableActions(true); let im = plain(d); metal.isHidden = true; pane.isHidden = !full
+        if full { view.layer!.contents = nil; pane.contents = im.cropping(to: CGRect(x: area[0], y: area[1] + rows(t), width: area[2], height: area[3])) } else { view.layer!.contents = im }; CATransaction.commit()
     }
 }
 let lock = NSLock(); var newest: (Data, UInt8)?
