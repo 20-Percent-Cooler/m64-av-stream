@@ -125,8 +125,9 @@ These picture samples were black, so their data bytes are 00:
 With 7-Bit Color on, this is the Nintendo 64's digital video bus (7-bit RGB plus sync signals) passed on sample by
 sample. With it off, the M64 sends one more bit per colour than that bus has: in a smoothed picture (Dithering or Force
 Dithering on) red and green took every value from 0 to 248, odd ones included; blue had odd values too, but we could
-not read it as exactly. Without smoothing the switch adds nothing: Episode I Racer then keeps to 32 levels per colour,
-5 bits. (Measured 2026-12-23, firmware 1.27.5.)
+not read it as exactly. Without smoothing it depends on the program: Episode I Racer keeps to 32 levels per colour,
+5 bits, while a film player that draws in 32-bit colour sent about 180 green and 220 red values a frame, half of them
+odd. (Measured 2026-12-23, firmware 1.27.5.)
 
 ### Where the flags come from
 
