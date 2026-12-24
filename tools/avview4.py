@@ -56,7 +56,7 @@ FLAGCOL={'hblank':(70,70,70),      # level 38 outside the 640 visible samples: f
 HERE=os.path.dirname(os.path.abspath(__file__)); FB=1920*1080*2; LW,NL=(794,313) if A.pal else (773,263); STRIP=48; SND=48      # STRIP: everything below the picture; SND: the sound part of it
 X0,X1=(0,LW) if A.full else (126,782) if A.pal else (106,762)          # visible picture = samples 114..753 (PAL 134..773) after the start of horizontal sync
 W=X1-X0; H=2*NL
-import padview
+import padview,srcinfo
 if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
 PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
@@ -150,11 +150,12 @@ if live:
     import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB),True]       # the sound repair (soundlive.c), if built
     TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
     if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
-    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave']+(['noweave'] if A.noweave else [])+(['film'] if A.film else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
-    vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
+    INFO=os.pipe(); info=threading.Event(); smode=[None]      # INFO: what the window's menu Source shows goes through here, about once a second, while that window is open
+    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave','info=%d'%INFO[0]]+(['noweave'] if A.noweave else [])+(['film'] if A.film else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
+    vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0,pass_fds=(INFO[0],)) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
     def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
-    aud=None if A.mute else player()
+    os.close(INFO[0]); aud=None if A.mute else player()
     # Never leave an old picture standing: after 0.3 s without N64 lines (signal lost, card repeating one frame, or card
     # silent) this thread shows a notice, and sets the card up again after 0.5 s and then every 1.5 s (a console restart puts
     # 0xF039 back to 0xA4). alive[0] is the time of the last captured frame that held a good number of N64 lines.
@@ -198,10 +199,44 @@ if live:
         for l in vid.stdout:
             f=l.split()
             if len(f)==2 and f[0]==b'noweave': noweave[0]=f[1]==b'1'; print('%.1f s: no weave: %s'%(time.time()-t0,'on' if noweave[0] else 'off'),file=sys.stderr,flush=True); continue
+            if len(f)==2 and f[0]==b'info': info.set() if f[1]==b'1' else info.clear(); continue
             if len(f)==2 and f[0]==b'film': film[0]=f[1]==b'1'; print('%.1f s: film mode: %s'%(time.time()-t0,'on' if film[0] else 'off'),file=sys.stderr,flush=True); continue
             if len(f)<3 or f[0]!=b'sound': continue
             ears[:]=[f[1]==b'1',f[2]==b'1']; repair[:]=[x==b'1' for x in (f[3:]+[b'0',b'0'])[:2]]; print('%.1f s: sound: left %s, right %s, repair %s, mono trick %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,*repair))),file=sys.stderr,flush=True)
     if vid.stdout: threading.Thread(target=listen,daemon=True).start()
+    def informer():      # the window about the source: the card's registers every other time, the stream's own numbers every time
+        turn=0; k=u=None; was=None
+        while True:
+            if not info.is_set(): was=None; turn=0; info.wait()
+            if turn%2==0:
+                if turn%10==0: u=srcinfo.usb()
+                k=None
+                if not A.raw and u is not None:                          # uvcraw holds the card
+                    with clock_:
+                        try:
+                            c=cardctl.Card()
+                            try: k=srcinfo.read(c)
+                            finally: c.close()
+                        except Exception: pass
+            turn+=1; now=time.time(); cur=(now,n,ndup,nfields,nlines,badlines,na,badfields); d=[a-b for a,b in zip(cur,was)] if was else None; was=cur
+            o=srcinfo.rows(u,k,CARD)+[('#','N64 stream','','')]; add=lambda *r: o.append((*r,'')[:4])
+            if lost[0]: add('bad','Stream','no N64 lines','Is the name right? Then restart the M64: it only looks at the name when it starts.')
+            elif d:
+                s=max(d[0],.1); std,fl='PAL' if A.pal else 'NTSC','%d and %d'%(NL,NL-1) if inter else '%d'%NL
+                add('ok','Stream','locked, %s %s'%(std,'480i' if inter and not A.pal else '576i' if inter else '288p' if A.pal else '240p'))
+                add('-','Fields','%.1f a second, %s lines of %d samples'%(d[3]/s,fl,LW)); add('-','Picture','640 x %d samples'%((576 if A.pal else 480) if inter else (288 if A.pal else 240)))
+                add('-','Colour','green stands in for red (exact sound)' if A.exact else '%d bits%s'%(bits,', so the M64\'s 7-Bit Color is off' if bits==8 else ''))
+                add('-','Sound','none now' if not d[6] else '%.0f samples a second%s'%(METER.rate or 0,'' if smode[0] is None else ', mono' if smode[0] else ', stereo'))
+                c_=[str(i+1) for i,p in enumerate((pad or ())[:4]) if p]; add('-','Controllers',', '.join(c_) if c_ and now-padt<2 else 'none seen')
+                if hand[0] is not None: add('-','Controls','handed over, the game gets none (left + right shoulder + Z + Start switches this)' if hand[0] else 'with the game')
+                o.append(('#','Capture','',''))
+                rate=(d[1]+d[2])/s; add('ok' if rate>57 else 'bad','Pictures from the card','%.0f a second, %.0f of them repeats'%(rate,d[2]/s) if not A.raw else '%.0f pieces a second'%rate,'' if rate>57 else 'The Mac or the USB link can\'t keep up: close other programs, try another port.')
+                odd=d[5]; add('ok' if odd<=2*s else 'bad','Damaged lines','%d of %d'%(odd,d[4]),'' if odd<=2*s else 'A few are normal when the picture mode changes; many mean lost data.')
+                add('-','Shown as','No Weave' if inter and noweave[0] else 'Film Mode' if inter and film[0] else 'both fields woven' if inter else 'every line twice')
+            try: os.write(INFO[1],srcinfo.text(o).encode())
+            except OSError: return
+            time.sleep(1)
+    if TAG: threading.Thread(target=informer,daemon=True).start()
     def eared(o):      # over 5 ms, so that it doesn't click
         want=ears.copy()
         if (gain==1).all() and (want==1).all(): return o
@@ -250,7 +285,7 @@ if live:
                 if METER.R and len(w)==len(pcm):
                     miss=np.rint(np.diff(np.r_[w[0]-METER.R if lastat is None else lastat,w])/METER.R).astype(np.int64)-1; raw=pcm; pcm=np.clip(np.rint(bridge(pcm,miss,tail)),-32768,32767).astype(np.int16); tail=np.r_[tail,raw][-2:]
                 if len(w): lastat=w[-1]
-            if fixing and not A.exact and F.mono()!=same and np.abs(pcm).max()>300: same=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
+            if fixing and not A.exact and F.mono()!=same and np.abs(pcm).max()>300: same=smode[0]=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
             if A.mono: pcm=pcm[:,[1,1]]
             L_=(pcm[:,0]>>8); R=(pcm[:,1]>>8); f=pcm.astype(np.float64)**2; lvn+=len(f); lvl+=float(f[:,0].sum()); lvr+=float(f[:,1].sum())
             if aud:

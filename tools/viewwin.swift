@@ -6,13 +6,14 @@
 // "Full Screen" (command-F, Esc to leave): only the game's picture, enlarged a whole number of times, black around it.
 // Menu "Help": a window that says what every setting does, the M64's own video settings too (command-?).
 // build: swiftc -O -swift-version 5 -o tools/viewwin tools/viewwin.swift
-// usage: viewwin WIDTH HEIGHT SCALE TITLE [crt] [tagged] [area=X,Y,W,H] [stats] [sound] [repair] [weave] [noweave] [film] [shot=OUT.png] [helpshot=OUT.png] < pictures
+// usage: viewwin WIDTH HEIGHT SCALE TITLE [crt] [tagged] [area=X,Y,W,H] [stats] [sound] [repair] [weave] [noweave] [film] [shot=OUT.png] [info=FD] [helpshot=OUT.png] [infoshot=OUT.png] < pictures
 //   crt     start with the CRT look            area    the part that is the game's picture (default: all of it); the rest is never filtered
 //   tagged  one more byte after each picture: 0 don't filter this one, 1 240p (every line there twice), 2 480i. Without it: 1
 //   stats   with the CRT look, once a second on stderr: pictures that came, that were handed to the screen, and the time between (median, longest)
 //   sound   menu "Sound": Left Side (command-L) and Right Side (command-R) on or off; with "repair" also Repair (command-3) and Mono Trick (command-4: a better repair when both sides carry the same sound); each change is a line "sound LEFT RIGHT [REPAIR MONO]" (1 on, 0 off) on stdout for the sender to act on
 //   weave   menu "Picture": No Weave and Film Mode, on or off; each change is a line "noweave 1", "noweave 0", "film 1" or "film 0" on stdout. "noweave", "film": it starts switched on
-//   helpshot  no window: the help text as a picture, saved, and done
+//   info    menu "Source": a window with the reports read from file descriptor FD (srcinfo.py says how they look); "info 1" on stdout when it opens, "info 0" when it closes
+//   helpshot, infoshot  no window: the help text, or a report from stdin, as a picture, saved, and done
 //   shot    no window: the first picture with the CRT look as it would look at SCALE, saved, and done; with "full": as in full screen          viewwin --tagged: exit code 0 = knows all this
 // SPDX-License-Identifier: GPL-3.0-or-later
 import AppKit
@@ -156,6 +157,31 @@ if let path = value("shot") {
     print(String(format: "%@: %d x %d, graphics chip %.2f ms", path, W, H, ms)); exit(cb!.status == .completed ? 0 : 1)
 }
 
+// Menu "Source": what comes in and how the capture card is set up, as the sender tells it: rows "KIND name value advice" with tabs
+// between, KIND "#" a title, "ok" / "bad" a checked setting, "-" plain information; a form feed ends each report.
+func sourceText(_ t: String) -> NSAttributedString {
+    let o = NSMutableAttributedString(), q = NSMutableParagraphStyle(), adv = NSMutableParagraphStyle(), head = NSMutableParagraphStyle(); var good = 0, bad = 0
+    q.tabStops = [NSTextTab(textAlignment: .left, location: 24), NSTextTab(textAlignment: .left, location: 190)]; q.headIndent = 190; q.paragraphSpacingBefore = 4
+    adv.firstLineHeadIndent = 190; adv.headIndent = 190; head.paragraphSpacingBefore = 16
+    func add(_ x: String, _ f: NSFont, _ p: NSParagraphStyle, _ c: NSColor = .labelColor) { o.append(NSAttributedString(string: x, attributes: [.font: f, .paragraphStyle: p, .foregroundColor: c])) }
+    let f = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular), b = NSFont.boldSystemFont(ofSize: 13)
+    for l in t.split(separator: "\n") {
+        let c = l.split(separator: "\t", omittingEmptySubsequences: false).map(String.init); if c.count < 4 { continue }
+        if c[0] == "#" { add(c[1] + "\n", .boldSystemFont(ofSize: 16), head); continue }
+        let ok = c[0] == "ok", no = c[0] == "bad"; good += ok ? 1 : 0; bad += no ? 1 : 0
+        add(ok ? "✓" : no ? "✗" : "", b, q, ok ? .systemGreen : .systemRed); add("\t" + c[1] + "\t", b, q); add(c[2] + "\n", f, q, no ? .systemRed : .labelColor)
+        if !c[3].isEmpty { add(c[3] + "\n", f, adv, .secondaryLabelColor) }
+    }
+    let first = NSMutableAttributedString(string: bad == 0 ? "Everything checked is right (\(good) checks)\n" : "\(bad) of \(good + bad) checks need a look\n", attributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: bad == 0 ? NSColor.systemGreen : NSColor.systemRed])
+    first.append(o); return first
+}
+func textShot(_ t: NSAttributedString, _ path: String) -> Never {      // to check a text without a screen
+    let v = NSTextView(frame: NSRect(x: 0, y: 0, width: 560, height: 10)); v.textContainerInset = NSSize(width: 16, height: 16); v.textStorage!.setAttributedString(t); v.sizeToFit()
+    let r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!; v.cacheDisplay(in: v.bounds, to: r)
+    try! r.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path)); exit(0)
+}
+if let q = value("infoshot") { textShot(sourceText(String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)), q) }
+
 let app = NSApplication.shared; app.setActivationPolicy(.regular)
 let tube = Tube(), metal = CAMetalLayer(), pane = CALayer()      // pane: the picture in full screen without the CRT look
 var full = false
@@ -195,6 +221,7 @@ final class Del: NSObject, NSWindowDelegate {
         }
         FileHandle.standardOutput.write(s.data(using: .utf8)!)
     }
+    @objc func source(_ i: Any?) { if !srcWin.isVisible { toldD.say(true) }; srcWin.makeKeyAndOrderFront(nil) }
     @objc func help(_ i: Any?) { helpWin.makeKeyAndOrderFront(nil) }
     @objc func pick(_ i: NSMenuItem) { crt = i.tag == 1; tick(); show() }
 }
@@ -238,6 +265,9 @@ let help: [(String, [(String, String)])] = [
         ("Repair  ⌘3", "Works out the sound bytes the capture card blurs, which takes most of the static away. Leave it on."),
         ("Mono Trick  ⌘4", "A better repair for games set to mono, where both sides carry the same sound. It notices by itself whether they do. Leave it on, and set the game to mono for the cleanest sound."),
     ] : []))] : []) + [
+] + (value("info") == nil ? [] : [("Source (this window)", [
+        ("Source and Setup  ⌘I", "What the capture card gets from the M64 and how the card is set up, live, with a check of everything the raw stream needs and what to do when something is wrong."),
+    ])]) + [
     ("Video menu of the M64 (raw stream)", [
         ("Dithering", "Smooths the dither pattern of the N64, only in games that ask for it. On: like a real N64. Off: the raw pixels."),
         ("Force Dithering", "The same smoothing in every game we tried. Leave it off for programs that already draw in 32-bit colour."),
@@ -265,22 +295,39 @@ func helpText() -> NSAttributedString {
     }
     return t
 }
-let helpWin: NSWindow = {
+func textWindow(_ title: String, _ text: NSAttributedString) -> (NSWindow, NSTextView) {
     let scroll = NSTextView.scrollableTextView(), t = scroll.documentView as! NSTextView
-    t.isEditable = false; t.textContainerInset = NSSize(width: 16, height: 16); t.textStorage!.setAttributedString(helpText())
+    t.isEditable = false; t.textContainerInset = NSSize(width: 16, height: 16); t.textStorage!.setAttributedString(text)
     let x = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
-    x.title = "What the Settings Do"; x.contentView = scroll; x.isReleasedWhenClosed = false; x.center(); return x      // closing it doesn't end the program: that is only the picture's window
-}()
-if let q = opt.first(where: { $0.hasPrefix("helpshot=") }) {      // to check the text without a screen
-    let v = NSTextView(frame: NSRect(x: 0, y: 0, width: 560, height: 10)); v.textContainerInset = NSSize(width: 16, height: 16); v.textStorage!.setAttributedString(helpText()); v.sizeToFit()
-    let r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!; v.cacheDisplay(in: v.bounds, to: r)
-    try! r.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: String(q.dropFirst(9)))); exit(0)
+    x.title = title; x.contentView = scroll; x.isReleasedWhenClosed = false; x.center(); return (x, t)      // closing it doesn't end the program: that is only the picture's window
 }
+let helpWin = textWindow("What the Settings Do", helpText()).0
+final class Told: NSObject, NSWindowDelegate {      // the sender only asks the card while somebody looks
+    func say(_ on: Bool) { FileHandle.standardOutput.write("info \(on ? 1 : 0)\n".data(using: .utf8)!) }
+    func windowWillClose(_ n: Notification) { say(false) }
+}
+let (srcWin, srcText) = textWindow("Source and Setup", NSAttributedString(string: "Asking the capture card ...", attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor])), toldD = Told()
+srcWin.delegate = toldD
+if let s = value("info"), let fd = Int32(s) {
+    Thread.detachNewThread {
+        let h = FileHandle(fileDescriptor: fd); var held = Data()
+        while true {
+            let d = h.availableData; if d.isEmpty { return }
+            held.append(d)
+            while let i = held.firstIndex(of: 12) {
+                let t = String(decoding: held[held.startIndex..<i], as: UTF8.self); held = Data(held[(i + 1)...])
+                DispatchQueue.main.async { srcText.textStorage!.setAttributedString(sourceText(t)) }
+            }
+        }
+    }
+}
+if let q = value("helpshot") { textShot(helpText(), q) }
 let stats = opt.contains("stats"); var came = 0.0, count = 0, shown: [Double] = [], told = CACurrentMediaTime()
 view.wantsLayer = true; view.layer!.magnificationFilter = .nearest; view.layer!.contentsGravity = .resizeAspect; view.layer!.backgroundColor = NSColor.black.cgColor
 metal.device = tube?.dev; metal.pixelFormat = .bgra8Unorm; metal.colorspace = srgb; metal.framebufferOnly = true; metal.maximumDrawableCount = 2; metal.isOpaque = true; metal.isHidden = true; view.layer!.addSublayer(pane); view.layer!.addSublayer(metal)
 pane.magnificationFilter = .nearest; pane.isHidden = true
-let bar = NSMenu(), first = NSMenuItem(), pic = NSMenuItem(); first.submenu = NSMenu(); pic.submenu = menu; bar.addItem(first); bar.addItem(pic); if opt.contains("sound") { let s = NSMenuItem(); s.submenu = ears; bar.addItem(s) }; let ask = NSMenu(title: "Help"), hi = NSMenuItem(title: "What the Settings Do", action: #selector(Del.help(_:)), keyEquivalent: "?"), hm = NSMenuItem(); hi.target = del; ask.addItem(hi); hm.submenu = ask; bar.addItem(hm); app.mainMenu = bar; tick()
+let bar = NSMenu(), first = NSMenuItem(), pic = NSMenuItem(); first.submenu = NSMenu(); pic.submenu = menu; bar.addItem(first); bar.addItem(pic); if opt.contains("sound") { let s = NSMenuItem(); s.submenu = ears; bar.addItem(s) }; if opt.contains(where: { $0.hasPrefix("info=") }) { let s = NSMenu(title: "Source"), i = NSMenuItem(title: "Source and Setup", action: #selector(Del.source(_:)), keyEquivalent: "i"), t = NSMenuItem(); i.target = del; s.addItem(i); t.submenu = s; bar.addItem(t) }
+let ask = NSMenu(title: "Help"), hi = NSMenuItem(title: "What the Settings Do", action: #selector(Del.help(_:)), keyEquivalent: "?"), hm = NSMenuItem(); hi.target = del; ask.addItem(hi); hm.submenu = ask; bar.addItem(hm); app.mainMenu = bar; tick()
 win.contentView = view; win.title = a[4]; win.delegate = del; win.contentAspectRatio = NSSize(width: w, height: h); win.isReleasedWhenClosed = false
 win.center(); win.orderFrontRegardless()               // in view, but the keyboard stays where it was
 let act = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled], reason: "live video")
