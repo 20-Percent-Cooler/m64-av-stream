@@ -59,7 +59,7 @@ if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
 PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
 LUT=np.load(os.path.join(HERE,'convlut.npy')).reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()      # R G B 0 as one number: looked up and stored in one go                    # build once with mklut.py
-LUT7=LUT; LUT8=SEV=None; bits=7; bitn=bitx=0; bitv=0      # SEV: 1 where a 7-bit colour gives this value; bitn, bitx: lit samples looked at, those with a value only 8-bit colours give
+LUT7=LUT; LUT8=SEV=None; bits=7; bitu=np.zeros(0,np.int64); bitn=bitv=0      # SEV: 1 where a 7-bit colour gives this value; bitu: the different values seen, in bitn pieces; bitv: votes for a change
 if not A.exact:
     try: LUT8=np.load(os.path.join(HERE,'convlut8.npy')).reshape(-1,4); SEV=LUT8[:,3].copy(); LUT8[:,3]=0; LUT8=LUT8.view(np.uint32).ravel()
     except FileNotFoundError: print('8-bit colour is shown rounded: run tools/mklut.py 8 once (makes convlut8.npy)',file=sys.stderr,flush=True)
@@ -391,11 +391,12 @@ while True:
     if m:
         if not A.exact:
             yc=(ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]
-            if LUT8 is not None:                                        # 7-bit or 8-bit colour? such values: 7-bit up to 20 % (measured), 8-bit about 46 %
-                s=yc[::31]; s=s[(s>>16)>8]; bitn+=len(s); bitx+=len(s)-int(np.count_nonzero(SEV.take(s)))
-                if bitn>=2000:
-                    b=8 if bitx>.33*bitn else 7 if bitx<.25*bitn else bits; bitv=bitv+1 if b!=bits else 0; bitn=bitx=0
+            if LUT8 is not None:      # 7-bit or 8-bit colour? Count the different values, not the samples (a menu is a few flat colours): only 8-bit colours give 4-13 % of them in 7-bit pictures, 43-45 % in 8-bit ones
+                q=yc[nf*7%31::31]; bitu=np.unique(np.r_[bitu,q[(q>>16)>8]]); bitn+=1
+                if len(bitu)>=400:
+                    x=1-np.count_nonzero(SEV.take(bitu))/len(bitu); b=8 if x>.3 else 7 if x<.2 else bits; bitv=bitv+1 if b!=bits else 0; bitu=bitu[:0]; bitn=0
                     if bitv>=3: bits=b; bitv=0; LUT=LUT8 if b==8 else LUT7; print('%scolour: %d bits'%('%.1f s: '%(time.time()-t0) if live else '',bits),file=sys.stderr,flush=True)
+                elif bitn>=60: bitu=bitu[:0]; bitn=0      # too few colours to tell: leave it as it is
         px=xpx if A.exact else LUT.take(yc); rgb=px.view(np.uint8).reshape(-1,4)[:,:3]      # rgb: the same memory
         sm=lv>=47; sm[1:]&=lv[:-1]<45; sm[0]&=prevL<45                  # line starts
         st=np.nonzero(sm)[0]; ln=np.cumsum(sm)                           # ln = 0 before this frame's first line start
