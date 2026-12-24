@@ -223,6 +223,7 @@ final class Del: NSObject, NSWindowDelegate {
         FileHandle.standardOutput.write(s.data(using: .utf8)!)
     }
     @objc func source(_ i: Any?) { if !srcWin.isVisible { toldD.say(true) }; srcWin.makeKeyAndOrderFront(nil) }
+    @objc func askCard(_ i: Any?) { FileHandle.standardOutput.write("askcard\n".data(using: .utf8)!); source(i) }
     @objc func help(_ i: Any?) { helpWin.makeKeyAndOrderFront(nil) }
     @objc func pick(_ i: NSMenuItem) { crt = i.tag == 1; tick(); show() }
 }
@@ -267,7 +268,7 @@ let help: [(String, [(String, String)])] = [
         ("Mono Trick  ⌘4", "A better repair for games set to mono, where both sides carry the same sound. It notices by itself whether they do. Leave it on, and set the game to mono for the cleanest sound."),
     ] : []))] : []) + [
 ] + (value("info") == nil ? [] : [("Source (this window)", [
-        ("Source and Setup  ⌘I", "What the capture card gets from the M64 and how the card is set up, live, with a check of everything the raw stream needs and what to do when something is wrong."),
+        ("Source and Setup  ⌘I", "What the capture card gets from the M64 and how the card is set up, live, with a check of everything the raw stream needs and what to do when something is wrong. The card itself is only asked at the start: every question costs a moment of picture. Ask the Card Again does it once more."),
     ])]) + [
     ("Video menu of the M64 (raw stream)", [
         ("Dithering", "Smooths the dither pattern of the N64, only in games that ask for it. On: like a real N64. Off: the raw pixels."),
@@ -327,7 +328,7 @@ let stats = opt.contains("stats"); var came = 0.0, count = 0, shown: [Double] = 
 view.wantsLayer = true; view.layer!.magnificationFilter = .nearest; view.layer!.contentsGravity = .resizeAspect; view.layer!.backgroundColor = NSColor.black.cgColor
 metal.device = tube?.dev; metal.pixelFormat = .bgra8Unorm; metal.colorspace = srgb; metal.framebufferOnly = true; metal.maximumDrawableCount = 2; metal.isOpaque = true; metal.isHidden = true; view.layer!.addSublayer(pane); view.layer!.addSublayer(metal)
 pane.magnificationFilter = .nearest; pane.isHidden = true
-let bar = NSMenu(), first = NSMenuItem(), pic = NSMenuItem(); first.submenu = NSMenu(); pic.submenu = menu; bar.addItem(first); bar.addItem(pic); if opt.contains("sound") { let s = NSMenuItem(); s.submenu = ears; bar.addItem(s) }; if opt.contains(where: { $0.hasPrefix("info=") }) { let s = NSMenu(title: "Source"), i = NSMenuItem(title: "Source and Setup", action: #selector(Del.source(_:)), keyEquivalent: "i"), t = NSMenuItem(); i.target = del; s.addItem(i); t.submenu = s; bar.addItem(t) }
+let bar = NSMenu(), first = NSMenuItem(), pic = NSMenuItem(); first.submenu = NSMenu(); pic.submenu = menu; bar.addItem(first); bar.addItem(pic); if opt.contains("sound") { let s = NSMenuItem(); s.submenu = ears; bar.addItem(s) }; if opt.contains(where: { $0.hasPrefix("info=") }) { let s = NSMenu(title: "Source"), i = NSMenuItem(title: "Source and Setup", action: #selector(Del.source(_:)), keyEquivalent: "i"), t = NSMenuItem(); let g = NSMenuItem(title: "Ask the Card Again", action: #selector(Del.askCard(_:)), keyEquivalent: ""); g.target = del; i.target = del; s.addItem(i); s.addItem(g); t.submenu = s; bar.addItem(t) }
 let ask = NSMenu(title: "Help"), hi = NSMenuItem(title: "What the Settings Do", action: #selector(Del.help(_:)), keyEquivalent: "?"), hm = NSMenuItem(); hi.target = del; ask.addItem(hi); hm.submenu = ask; bar.addItem(hm); app.mainMenu = bar; tick()
 win.contentView = view; win.title = a[4]; win.delegate = del; win.contentAspectRatio = NSSize(width: w, height: h); win.isReleasedWhenClosed = false
 win.center(); win.orderFrontRegardless()               // in view, but the keyboard stays where it was

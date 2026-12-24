@@ -279,9 +279,15 @@ One 16-bit two's-complement stereo sample per entry:
 | right | A green | A blue |
 | left | B blue | A red |
 
-About 799.4 entries per HDMI frame with our test program, i.e. about 47,962 samples a second. With a silent or
-stalled sound output we saw fewer entries, so entries seem to be sent only when the N64 puts out sound; that was
-not studied.
+About 799.4 entries per HDMI frame with our test program, i.e. about 47,962 samples a second.
+**Silence is not sent** (2026-12-23). The console leaves out a sample that equals the one before it, so a pause sends
+nothing at all. In a 10 s recording of a silent screen (600 captured frames, 566 of them different) there was no sound
+entry, no unknown tag and no empty slot with data in it, only picture entries and the frame header; two shorter
+recordings in the card modes that show the other bytes had nothing else that came and went either. So there is no
+"still here" mark for the sound. In quiet passages the gaps between sound entries are whole multiples of the normal
+spacing (552 picture samples at 22 kHz), so the sound's beat runs on unsent. A decoder gets the length of a pause by
+counting picture samples, which never stop, and repeats the last value for that long. HDMI info packets are not
+covered by this: the capture card may not pass them all on.
 
 ## Frame header
 

@@ -70,7 +70,7 @@ CM=np.c_[_m[:9].reshape(3,3)/4096.0,[(_m[9]-2048)/4096.0,128+(_m[10]-2048)/4096.
 import soundrate
 if A.pal: soundrate.PCLK=49656530/4                                         # PAL video clock, a sample every 4
 from soundrate import SpacingRate,Resampler,PCLK,bridge
-METER=SpacingRate(); npos=0; RES=Resampler()                                 # the game sets the sound rate: measured from the stream
+METER=SpacingRate(); npos=0; RES=Resampler(auto=True)                                 # the game sets the sound rate: measured from the stream
 live=not A.file
 if live:
     sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import cardctl
@@ -154,7 +154,8 @@ if live:
     WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave','info=%d'%INFO[0]]+(['noweave'] if A.noweave else [])+(['film'] if A.film else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0,pass_fds=(INFO[0],)) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
-    def player(): return subprocess.Popen([HERE+'/sndplay'] if os.path.exists(HERE+'/sndplay') else ['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
+    own=os.path.exists(HERE+'/sndplay')
+    def player(): return subprocess.Popen([HERE+'/sndplay'] if own else ['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
     os.close(INFO[0]); aud=None if A.mute else player()
     # Never leave an old picture standing: after 0.3 s without N64 lines (signal lost, card repeating one frame, or card
     # silent) this thread shows a notice, and sets the card up again after 0.5 s and then every 1.5 s (a console restart puts
@@ -199,27 +200,38 @@ if live:
         for l in vid.stdout:
             f=l.split()
             if len(f)==2 and f[0]==b'noweave': noweave[0]=f[1]==b'1'; print('%.1f s: no weave: %s'%(time.time()-t0,'on' if noweave[0] else 'off'),file=sys.stderr,flush=True); continue
+            if f==[b'askcard']: asked.set(); continue
             if len(f)==2 and f[0]==b'info': info.set() if f[1]==b'1' else info.clear(); continue
             if len(f)==2 and f[0]==b'film': film[0]=f[1]==b'1'; print('%.1f s: film mode: %s'%(time.time()-t0,'on' if film[0] else 'off'),file=sys.stderr,flush=True); continue
             if len(f)<3 or f[0]!=b'sound': continue
             ears[:]=[f[1]==b'1',f[2]==b'1']; repair[:]=[x==b'1' for x in (f[3:]+[b'0',b'0'])[:2]]; print('%.1f s: sound: left %s, right %s, repair %s, mono trick %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,*repair))),file=sys.stderr,flush=True)
     if vid.stdout: threading.Thread(target=listen,daemon=True).start()
-    def informer():      # the window about the source: the card's registers every other time, the stream's own numbers every time
-        turn=0; k=u=None; was=None
+    # Asking the card for its registers (25 questions, 0.3 s) costs picture: 23 broken fields in 20 s when it was done every 2 s, 1 without. So it is
+    # asked once after the start and once when a lost signal is back, as often as it likes while there is none, and when the window's menu says so.
+    asked=threading.Event(); card=[None,None,'']
+    def askcard():
+        u=srcinfo.usb(); k=None
+        if not A.raw and u is not None:                                  # uvcraw holds the card
+            with clock_:
+                try:
+                    c=cardctl.Card()
+                    try: k=srcinfo.read(c)
+                    finally: c.close()
+                except Exception: pass
+        card[:]=[u,k,time.strftime('%H:%M:%S')]
+    def asker():
+        time.sleep(3.3); askcard(); gone_=False
         while True:
-            if not info.is_set(): was=None; turn=0; info.wait()
-            if turn%2==0:
-                if turn%10==0: u=srcinfo.usb()
-                k=None
-                if not A.raw and u is not None:                          # uvcraw holds the card
-                    with clock_:
-                        try:
-                            c=cardctl.Card()
-                            try: k=srcinfo.read(c)
-                            finally: c.close()
-                        except Exception: pass
-            turn+=1; now=time.time(); cur=(now,n,ndup,nfields,nlines,badlines,na,badfields); d=[a-b for a,b in zip(cur,was)] if was else None; was=cur
-            o=srcinfo.rows(u,k,CARD)+[('#','N64 stream','','')]; add=lambda *r: o.append((*r,'')[:4])
+            hit=asked.wait(2); asked.clear()
+            if lost[0]: gone_=True; askcard()
+            elif gone_: gone_=False; time.sleep(1); askcard()
+            elif hit: askcard()
+    def informer():      # the window about the source: what the card said last, and the stream's own numbers
+        was=None
+        while True:
+            if not info.is_set(): was=None; info.wait()
+            u,k,at=card; now=time.time(); cur=(now,n,ndup,nfields,nlines,badlines,na,badfields); d=[a-b for a,b in zip(cur,was)] if was else None; was=cur
+            o=(srcinfo.rows(u,k,CARD,at) if at else [('#','Capture card','',''),('-','Card','being asked','')])+[('#','N64 stream','','')]; add=lambda *r: o.append((*r,'')[:4])
             if lost[0]: add('bad','Stream','no N64 lines','Is the name right? Then restart the M64: it only looks at the name when it starts.')
             elif d:
                 s=max(d[0],.1); std,fl='PAL' if A.pal else 'NTSC','%d and %d'%(NL,NL-1) if inter else '%d'%NL
@@ -227,6 +239,7 @@ if live:
                 add('-','Fields','%.1f a second, %s lines of %d samples'%(d[3]/s,fl,LW)); add('-','Picture','640 x %d samples'%((576 if A.pal else 480) if inter else (288 if A.pal else 240)))
                 add('-','Colour','green stands in for red (exact sound)' if A.exact else '%d bits%s'%(bits,', so the M64\'s 7-Bit Color is off' if bits==8 else ''))
                 add('-','Sound','none now' if not d[6] else '%.0f samples a second%s'%(METER.rate or 0,'' if smode[0] is None else ', mono' if smode[0] else ', stereo'))
+                if RES.on and not A.mute: add('-','Sound delay','%.0f ms in this window: %.0f waiting, %s in the player'%(RES.TARGET*1000+(24 if own else 370),RES.TARGET*1000,'about 24' if own else 'up to 370 (build tools/sndplay.c)'))
                 c_=[str(i+1) for i,p in enumerate((pad or ())[:4]) if p]; add('-','Controllers',', '.join(c_) if c_ and now-padt<2 else 'none seen')
                 if hand[0] is not None: add('-','Controls','handed over, the game gets none (left + right shoulder + Z + Start switches this)' if hand[0] else 'with the game')
                 o.append(('#','Capture','',''))
@@ -236,7 +249,7 @@ if live:
             try: os.write(INFO[1],srcinfo.text(o).encode())
             except OSError: return
             time.sleep(1)
-    if TAG: threading.Thread(target=informer,daemon=True).start()
+    if TAG: threading.Thread(target=asker,daemon=True).start(); threading.Thread(target=informer,daemon=True).start()
     def eared(o):      # over 5 ms, so that it doesn't click
         want=ears.copy()
         if (gain==1).all() and (want==1).all(): return o
@@ -260,31 +273,41 @@ if live:
             sent+=due
     if aud: threading.Thread(target=feeder,daemon=True).start()
     # Sound gets its own thread: repaired (soundlive.c, about 1 ms for 8 ms of sound, up to 448 samples later) or as sounddec.py makes it.
-    # In: the sound entries of a piece, or None for a piece without any.
+    # In: the sound entries of a piece (None: it has none), their places in picture samples, and the place where the piece ends. While the sound stands
+    # still the console sends none, but the picture samples go on: they say how long the pause is, and it is filled as it happens.
     sndq=queue.Queue(maxsize=100)
     def sounder():
         global R,L_,lvn,lvl,lvr
-        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; none=0; fixing=False; same=None; wait=np.zeros(0); lastat=None; tail=np.zeros((0,2)); q=None      # wait: the places of the sounds not played yet
+        F=soundlive.LiveFix(SLIB,_m) if SLIB else None; fixing=False; same=None; wait=np.zeros(0); lastat=None; tail=np.zeros((0,2)); q=None      # wait: the places of the sounds not played yet
         while True:
             q=sndq.get()
-            if isinstance(q,tuple) and len(q)==2: q,sat_=q; wait=np.r_[wait,sat_]
+            pend=None
+            if isinstance(q,tuple) and len(q)==3:
+                q,sat_,pend=q
+                if q is not None: wait=np.r_[wait,sat_]
             if isinstance(q,tuple): pcm=np.repeat(q[0][:,None],2,1)            # --exact: finished samples
             elif q is None:
-                none+=1
-                if none!=3 or not fixing: continue                          # the sound has stopped: give out what is held back
-                pcm=F.push(np.zeros((0,4),np.uint8),True)
+                pcm=np.zeros((0,2),np.int16)
+                if len(wait) and pend-wait[-1]>.01*PCLK:
+                    if fixing: pcm=F.push(np.zeros((0,4),np.uint8),True)      # 10 ms without sound: give out what is held back
             else:
-                none=0; old=np.zeros((0,2),np.int16)
+                old=np.zeros((0,2),np.int16)
                 if fixing and not repair[0]: old=F.push(np.zeros((0,4),np.uint8),True)
                 fixing=repair[0]
                 if F: F.usemono(repair[1])
                 pcm=F.push(q) if fixing else np.concatenate((old,np.stack(DEC.decode(q[:,0],q[:,1],q[:,3],q[:,2]),1).astype(np.int16)))
-            if not len(pcm): continue
-            if not A.exact:                                                 # the ones the console left out: put in, so that they neither click nor pull the sound together
+            if fixing and pend is not None and METER.R and len(wait)>len(pcm) and pend-wait[len(pcm)]>soundlive.AHEAD*METER.R+.015*PCLK:      # nearly silent: few sounds are sent, and those held back would wait for seconds
+                pcm=np.concatenate((pcm,F.push(np.zeros((0,4),np.uint8),True)))
+            if len(pcm) and not A.exact:                                                 # the ones the console left out: put in, so that they neither click nor pull the sound together
                 w,wait=wait[:len(pcm)],wait[len(pcm):]
                 if METER.R and len(w)==len(pcm):
-                    miss=np.rint(np.diff(np.r_[w[0]-METER.R if lastat is None else lastat,w])/METER.R).astype(np.int64)-1; raw=pcm; pcm=np.clip(np.rint(bridge(pcm,miss,tail)),-32768,32767).astype(np.int16); tail=np.r_[tail,raw][-2:]
+                    miss=np.rint(np.diff(np.r_[w[0]-METER.R if lastat is None else lastat,w])/METER.R).astype(np.int64)-1; raw=pcm; pcm=np.clip(np.rint(bridge(pcm,miss,tail,2000)),-32768,32767).astype(np.int16); tail=np.r_[tail,raw][-2:]
                 if len(w): lastat=w[-1]
+            if q is None and pend is not None and len(wait) and pend-wait[-1]>.01*PCLK: wait=wait[:0]      # nothing is held back any more
+            if pend is not None and lastat is not None and METER.R and not len(wait) and len(tail):      # a pause: the last value goes on, to 2 ms before the end of the piece
+                k=min(int((pend-.002*PCLK-lastat)/METER.R),48000)
+                if k>0: hold=np.repeat(np.clip(np.rint(tail[-1:]),-32768,32767),k,0).astype(np.int16); pcm=np.concatenate((pcm,hold)); lastat+=k*METER.R; tail=hold[-2:] if k>1 else np.r_[tail,hold][-2:]
+            if not len(pcm): continue
             if fixing and not A.exact and F.mono()!=same and np.abs(pcm).max()>300: same=smode[0]=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
             if A.mono: pcm=pcm[:,[1,1]]
             L_=(pcm[:,0]>>8); R=(pcm[:,1]>>8); f=pcm.astype(np.float64)**2; lvn+=len(f); lvl+=float(f[:,0].sum()); lvr+=float(f[:,1].sum())
@@ -428,7 +451,7 @@ while True:
     if A.exact: pass
     elif live:
         if am.any(): na+=int(am.sum())
-        try: sndq.put_nowait((np.stack((ya[am],cb[am],y1[am],cr[am]),1).astype(np.uint8),sat) if am.any() else None)
+        try: sndq.put_nowait((np.stack((ya[am],cb[am],y1[am],cr[am]),1).astype(np.uint8) if am.any() else None,sat,npos))
         except queue.Full: pass
     elif am.any():
         Ls,Rs=DEC.decode(ya[am],cb[am],cr[am],y1[am])      # sounddec.py: left, right as 16-bit samples
@@ -562,7 +585,7 @@ while True:
             if rowend:
                 re_=np.array(rowend); print('HDMI frame ended at N64 line: min %d median %d max %d; inside the picture (18-257) %d of %d'%(re_.min(),np.median(re_),re_.max(),((re_>=18)&(re_<258)).sum(),len(re_)),flush=True); rowend.clear()
             if fok: print('%.0f s: film mode: %d pairs of fields shown, %d skipped'%(now-t0,fshown,fskip),file=sys.stderr,flush=True); fshown=fskip=0
-            print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time, pieces not drawn to catch up %d, most waiting %.0f ms)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),gapmax*1000,workmax*1000,idle/(now-tl)*100,caught,waitmax/FB/60*1000),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; waitmax=0; lvn=0; lvl=lvr=0.0
+            print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; kept waiting %.0f ms, ran dry %d times; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time, pieces not drawn to catch up %d, most waiting %.0f ms)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),RES.TARGET*1000,RES.dry,gapmax*1000,workmax*1000,idle/(now-tl)*100,caught,waitmax/FB/60*1000),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; waitmax=0; lvn=0; lvl=lvr=0.0
 print('%d frames, repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound samples %d'%(n,ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,na),file=sys.stderr)
 if A.png:
     from PIL import Image; Image.fromarray(out).resize((W*3//2,(H+STRIP)*3//2),Image.NEAREST).save(A.png)

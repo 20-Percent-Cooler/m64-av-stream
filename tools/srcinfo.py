@@ -1,5 +1,6 @@
 """What the capture card gets and how it is set up, with a check of everything the raw stream needs. avview4.py shows it in its
-window (menu Source, command-I); by itself it prints the card's part once, also while a viewer runs. It only reads.
+window (menu Source, command-I); by itself it prints the card's part once, also while a viewer runs (whose picture stumbles for a
+moment: the card doesn't like questions while it captures). It only reads.
 usage: srcinfo.py
 
 Every row is (kind, name, value, what to do): kind '#' a title, 'ok' / 'bad' a checked setting, '-' plain information."""
@@ -22,9 +23,9 @@ def monitor(c):
 def read(c):
     """the card's registers: about 0.2 s"""
     return dict(name=monitor(c),timing=c.timing(4),reg={a:c.rd(a) for a in (0xF030,0xF039,0xF65C,0xF65E,0xF6B0,0xF6BE,0xF6BF)})
-def rows(u,k,mode=None):
-    """u: usb(), k: read() or None when the card can't be asked, mode: the (0xF030, 0xF039) the viewer wants"""
-    o=[('#','Capture card','','')]; add=lambda good,n,v,fix='': o.append(('ok' if good else 'bad',n,v,'' if good else fix))
+def rows(u,k,mode=None,at=None):
+    """u: usb(), k: read() or None when the card can't be asked, mode: the (0xF030, 0xF039) the viewer wants, at: when they were read"""
+    o=[('#','Capture card','','')]+([('-','Asked at',at+' (again: menu Source; the picture stumbles for a moment)','')] if at else []); add=lambda good,n,v,fix='': o.append(('ok' if good else 'bad',n,v,'' if good else fix))
     if u is None: add(False,'Card','not found','Plug the MS2130 / MS2131 card into a USB 3 port.'); return o
     if u:
         add(True,'Card','%s, %s chip'%(u['name'],CHIP.get(u['pid'],'?')))
