@@ -154,7 +154,7 @@ if live:
     WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave','info=%d'%INFO[0]]+(['noweave'] if A.noweave else [])+(['film'] if A.film else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0,pass_fds=(INFO[0],)) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
-    def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
+    def player(): return subprocess.Popen([HERE+'/sndplay'] if os.path.exists(HERE+'/sndplay') else ['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
     os.close(INFO[0]); aud=None if A.mute else player()
     # Never leave an old picture standing: after 0.3 s without N64 lines (signal lost, card repeating one frame, or card
     # silent) this thread shows a notice, and sets the card up again after 0.5 s and then every 1.5 s (a console restart puts

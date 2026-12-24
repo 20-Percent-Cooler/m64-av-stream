@@ -94,6 +94,7 @@ real AV adapter handles these settings, nor what they do to the normal HDMI pict
 | `tools/exactmono.py` | exact sound of a game set to mono, for `avview4.py --exact` (card mode 0x06; tried in 240p only): both sides then carry the same sample, so every byte of it can be read. No red in the picture (green stands in), some lines come out wrong, no buttons shown. A few samples that look like picture data are told apart by their place and the samples around them |
 | `tools/exactsound.py` | sound from the card's exact mode 0x06: right channel complete, left channel's high byte |
 | `tools/soundlive.c`, `tools/soundlive.py` | takes most of the static out of the live sound in `avview4.py`: the card's converting mode blurs the sound bytes. Best with a game set to mono: both sides then carry the same sample, which it notices and uses (build: see the first lines of the `.c`; without it the static stays) |
+| `tools/sndplay.c` | plays the sound for `avview4.py` with about 0.04 s of delay; without it ffmpeg does, which held 0.17 to 0.37 s here (build: see its first lines) |
 | `tools/soundrate.py` | measures the sound rate from the stream (the game sets it) and resamples to 48 kHz for `avview4.py` |
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
 | `tools/mklut.py` | builds the colour tables `avview4.py` needs, for 7-bit and 8-bit colour (once, about a minute) |
