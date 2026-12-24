@@ -21,6 +21,7 @@ ap.add_argument('--file'); ap.add_argument('--png'); ap.add_argument('--snap'); 
 ap.add_argument('--mono',action='store_true',help='play the right channel in both ears (the left is approximate in this card mode and crackles)')
 ap.add_argument('--swap',action='store_true',help='480i: swap which field goes on the upper rows')
 ap.add_argument('--noweave',action='store_true',help='480i: start with No Weave: only the newest field, each line twice, instead of two fields woven together: no combing on what moves. Loses nothing when the M64\'s Forced Progressive is on (both fields carry the same lines), half the lines when it is off. The window\'s menu Picture (command-5) switches it at any time; snapshots follow it, recordings don\'t')
+ap.add_argument('--film',action='store_true',help='480i: start in Film Mode, for programs that draw 30 (or 24) whole pictures a second: a pair of fields is only shown when both come from the same picture, so all 480 lines without combing. A pair that combs more than the one before it is skipped. No help when every field is a new moment (60 a second): use No Weave. The window\'s menu Picture (command-6) switches it at any time')
 ap.add_argument('--full',action='store_true',help='show the whole 773-sample line (sync and blanking included)')
 ap.add_argument('--flags',action='store_true',help='with the whole line: colour everything outside the picture by its sync flags (see FLAGCOL)')
 ap.add_argument('--apipe',metavar='PATH',help='write the decoded sound (s16le stereo, at the stream\'s own rate) to PATH, e.g. a FIFO a streamer reads; opened and written from its own thread, dropped if nobody reads it')
@@ -34,7 +35,8 @@ ap.add_argument('--pal',action='store_true',help='start set up for PAL: 794 samp
 ap.add_argument('--nowin',action='store_true',help='no viewer window (with --pipe)')
 ap.add_argument('--data',action='store_true',help='show the raw data live below the picture: the header entries, and what changes outside the picture (blank samples, flags, empty slots)')
 ap.add_argument('--nopad',action='store_true',help='no controller below the picture (the "handed over" message still shows)')
-A=ap.parse_args(); noweave=[A.noweave]
+A=ap.parse_args(); noweave=[A.noweave]; film=[A.film]
+if A.film and A.noweave: ap.error('--film or --noweave, not both')
 if A.usb and not A.raw: A.raw=2
 if A.exact and A.raw: ap.error('--exact reads the card through the camera system: not with --raw / --usb')
 if A.pal and (A.exact or A.pipe or A.flags): ap.error('--pal: not with --exact, --pipe or --flags')
@@ -148,7 +150,7 @@ if live:
     import soundlive; SLIB=soundlive.load(); repair=[bool(SLIB),True]       # the sound repair (soundlive.c), if built
     TAG=not A.nowin and os.path.exists(WIN) and subprocess.run([WIN,'--tagged'],stdout=subprocess.DEVNULL).returncode==0
     if A.crt and not TAG: print('no CRT look: build tools/viewwin.swift first (its first lines say how)',file=sys.stderr,flush=True)
-    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave']+(['noweave'] if A.noweave else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
+    WOPT=(['tagged',('area=6,48,640,576' if A.pal else 'area=%d,36,640,480'%(112-X0))]+(['crt'] if A.crt else [])+['weave']+(['noweave'] if A.noweave else [])+(['film'] if A.film else [])+([] if A.mute else ['sound']+(['repair'] if SLIB and not A.exact else []))) if TAG else []
     vid=subprocess.Popen(['/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL) if A.nowin else subprocess.Popen([WIN,str(W),str(H+STRIP),'1.5',TITLE]+WOPT,stdin=subprocess.PIPE,stdout=subprocess.PIPE if TAG else None,bufsize=0) if os.path.exists(WIN) else subprocess.Popen(ff+['-f','rawvideo','-pixel_format','rgb24','-video_size','%dx%d'%(W,H+STRIP),'-framerate','60','-i','-',
         '-vf','scale=%d:%d:flags=neighbor'%(W*3//2,(H+STRIP)*3//2),'-window_title',TITLE],stdin=subprocess.PIPE,bufsize=0)
     def player(): return subprocess.Popen(['/opt/homebrew/bin/ffmpeg','-hide_banner','-loglevel','error','-f','s16le','-ar','48000','-ch_layout','stereo','-i','-','-f','audiotoolbox','-'],stdin=subprocess.PIPE,bufsize=0)   # macOS sound output (ffplay went silent after a second)
@@ -196,6 +198,7 @@ if live:
         for l in vid.stdout:
             f=l.split()
             if len(f)==2 and f[0]==b'noweave': noweave[0]=f[1]==b'1'; print('%.1f s: no weave: %s'%(time.time()-t0,'on' if noweave[0] else 'off'),file=sys.stderr,flush=True); continue
+            if len(f)==2 and f[0]==b'film': film[0]=f[1]==b'1'; print('%.1f s: film mode: %s'%(time.time()-t0,'on' if film[0] else 'off'),file=sys.stderr,flush=True); continue
             if len(f)<3 or f[0]!=b'sound': continue
             ears[:]=[f[1]==b'1',f[2]==b'1']; repair[:]=[x==b'1' for x in (f[3:]+[b'0',b'0'])[:2]]; print('%.1f s: sound: left %s, right %s, repair %s, mono trick %s'%(time.time()-t0,*('on' if e else 'off' for e in (*ears,*repair))),file=sys.stderr,flush=True)
     if vid.stdout: threading.Thread(target=listen,daemon=True).start()
@@ -291,6 +294,16 @@ if A.exact: import exactmono; EX=exactmono.ExactMono()
 rowend=[]; hcand=hshown=None; hcount=0
 flat=np.zeros((2*NL+1)*LW,np.uint32); fields=flat[:2*NL*LW].view(np.uint8).reshape(2,NL,LW,4)[...,:3]; out=np.zeros((H+STRIP,W,3),np.uint8)
 VBL=np.zeros(2*NL+1,bool)                                                  # --flags: which lines are vertical blanking
+# Film Mode: fpic holds the pair of fields on show. A program that draws whole pictures at 30 or 24 a second sends each as two or three
+# fields; two neighbouring fields of one picture fit together, two of different pictures comb where something moved.
+fbuf=np.zeros_like(flat); fpic=fbuf[:2*NL*LW].view(np.uint8).reshape(2,NL,LW,4)[...,:3]; fok=False; fcomb=0.0; fheld=0; fshown=fskip=0
+def filmstep():      # a field is complete, the one before it still whole in the other half of flat: show the two together?
+    global fok,fcomb,fheld,fshown,fskip
+    u=fields[0][18:258,114:752:3,1].astype(np.int16); d=fields[1][18:258,114:752:3,1].astype(np.int16)
+    p=d[:-1]-u[:-1]; q=d[:-1]-u[1:]; c=float(np.where((p>0)==(q>0),np.minimum(np.abs(p),np.abs(q)),0).sum())      # by how much lines stick out from both their neighbours
+    if fok and fheld<2 and c>1.02*fcomb: fheld+=1; fskip+=1      # more than the last pair: two different pictures. Never more than two skipped in a row
+    else: np.copyto(fbuf,flat); fok=True; fheld=0; fshown+=1
+    fcomb=c
 # lock state carried from one captured frame to the next
 prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False; swi=0                                  # swi: pieces in a row with lines of the other standard
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
@@ -418,14 +431,16 @@ while True:
                 os.execv(sys.executable,[sys.executable,os.path.abspath(sys.argv[0])]+[a for a in sys.argv[1:] if a!='--pal']+([] if A.pal else ['--pal']))
         more=np.zeros(len(st),int)
         if A.pal and len(st): more=np.clip(np.rint(np.r_[st[0]+col0,sp]/LW).astype(int)-1,0,2)       # a line start that isn't seen (PAL: one in vertical sync) still counts
+        cuts=[]; fm=film[0] and not noweave[0]
         for j in range(len(st)):
             row+=int(more[j])
             if v49[j] and not prev49:                                    # first vertical-sync line: a new field starts here
-                flen=row+1; nfields+=1
+                flen=row+1; nfields+=1; was=fld
                 if flen in (NL-1,NL):
                     lens.append(flen); del lens[:-8]
                     inter=NL-1 in lens                                    # 240p fields are always 263 lines; 480i alternates 263 / 262
                     fld=(1 if flen==NL else 0)^(1 if A.swap else 0) if inter else 0
+                    if fm and inter and fld!=was: cuts.append(int(st[j]))
                 else: badfields+=1
                 row=0
             else: row+=1
@@ -438,7 +453,10 @@ while True:
             rgb[(lv==38)&~vis]=FLAGCOL['hblank']; rgb[(lv==38)&vis&VBL[slot]&(rgb.max(1)<8)]=FLAGCOL['vblank']; rgb[lv==39]=FLAGCOL['both']
             rgb[lv==42]=FLAGCOL['burst']; rgb[(lv==40)|(lv==41)|((lv>=43)&(lv<=45))]=FLAGCOL['eq']
             rgb[lv==46]=FLAGCOL['vsync']; rgb[(lv==47)|(lv==48)]=FLAGCOL['hsync']; rgb[lv==49]=FLAGCOL['vhsync']
-        flat[ix]=px
+        at=0
+        for c in cuts: flat[ix[at:c]]=px[at:c]; at=c; filmstep()      # before the next field's lines overwrite the pair
+        flat[ix[at:]]=px[at:]
+        if not (fm and inter): fok=False
         prevL=int(lv[-1]); col0=int(col[-1])+1
     if A.raw and A.nowin and pipef and not inter:      # rows as they arrive: the picture after every piece, nothing else
         try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
@@ -459,6 +477,7 @@ while True:
         if fld==long: k=at; one=(fields[long][:k],fields[1-long][max(k,1)-1:NL-1])
         else: k=min(at+1,NL); one=(fields[1-long][:k-1],fields[long][k:NL])
         out[2*(NL-len(one[1])):H:2]=one[1][:,X0:X1]; j=k-len(one[0]); out[:2*j]=0; out[2*j:2*k:2]=one[0][:,X0:X1]; out[1:H:2]=out[0:H:2]
+    elif inter and fok: out[0:H:2]=fpic[0][:,X0:X1]; out[1:H:2]=fpic[1][:,X0:X1]
     elif inter: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=fields[1][:,X0:X1]
     else: out[0:H:2]=fields[0][:,X0:X1]; out[1:H:2]=out[0:H:2]
     sp_=out[H:H+SND]; sp_[:]=18; sp_[SND//4]=40; sp_[3*SND//4]=40
@@ -498,6 +517,7 @@ while True:
         if now-tl>=5:
             if rowend:
                 re_=np.array(rowend); print('HDMI frame ended at N64 line: min %d median %d max %d; inside the picture (18-257) %d of %d'%(re_.min(),np.median(re_),re_.max(),((re_>=18)&(re_<258)).sum(),len(re_)),flush=True); rowend.clear()
+            if fok: print('%.0f s: film mode: %d pairs of fields shown, %d skipped'%(now-t0,fshown,fskip),file=sys.stderr,flush=True); fshown=fskip=0
             print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time, pieces not drawn to catch up %d, most waiting %.0f ms)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),gapmax*1000,workmax*1000,idle/(now-tl)*100,caught,waitmax/FB/60*1000),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; waitmax=0; lvn=0; lvl=lvr=0.0
 print('%d frames, repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound samples %d'%(n,ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,na),file=sys.stderr)
 if A.png:

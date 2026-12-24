@@ -53,12 +53,15 @@ Several switches in the M64's video menu change the raw stream too, at once and 
 | Force Dithering | off | off | the same smoothing in every program we tried |
 | Anti-Aliasing | on | off | softens the edges of 3D shapes, and blends the first and last picture line with the border |
 | Divot | on | off | small corrections on those same edges |
-| 7-Bit Color | on | on | on: the lowest bit of each colour is cut off. Off: 8-bit colour, which only shows when something smooths the picture |
+| 7-Bit Color | on | on | on: the lowest bit of each colour is cut off. Off: 8-bit colour, which shows when something smooths the picture or the program draws in 32-bit colour |
 | Forced Progressive | off | off | 480i only. On: both fields carry the same lines. Episode I Racer lost half its vertical detail; other games may not (below) |
 | Bilinear, Noise Filter, Deblur | either | either | not one pixel changed in our test scene |
 
-For the smoothest colour, turn Force Dithering on and 7-Bit Color off; `avview4.py` notices and shows all 8 bits. If
-480i combing bothers you, leave Forced Progressive off and use the viewer's No Weave instead.
+For the smoothest colour, turn Force Dithering on and 7-Bit Color off; `avview4.py` notices and shows all 8 bits. A
+program that draws in 32-bit colour (our film player does) has 8 bits by itself: there 7-Bit Color off is enough, and
+Force Dithering is better left off. If
+480i combing bothers you, leave Forced Progressive off and use the viewer's Film Mode (programs that draw 30 or 24 whole
+pictures a second) or No Weave (60) instead.
 
 What Forced Progressive costs should depend on how a 480i game draws. One that keeps a full 480-line picture in memory
 loses every second line. One that only ever draws 240 lines at a time has little to lose. We tested one game, Episode I
@@ -85,7 +88,7 @@ real AV adapter handles these settings, nor what they do to the normal HDMI pict
 | `tools/sounddec.py` | the quick sound decoder for the card's converting mode, used by `avview4.py` when `soundlive` isn't built and with `--file`. Both channels are approximate: against a clean soundtrack put through the card's formula about 13 % of the right samples and 31 % of the left were wrong, mostly by one step of 256 or a few, heard as static (`avview4.py --mono` plays the right in both ears) |
 | `tools/padview.py` | reads the four controllers' buttons from the header for `avview4.py` and draws them |
 | `tools/headrec.py` | records the exact header bytes over time, e.g. while buttons are pressed |
-| `tools/viewwin.swift` | plain video window for `avview4.py` that ignores plain keys; its menu Picture switches a CRT look on and off, drawn on the graphics chip (`avview4.py --crt` starts with it; recordings stay unfiltered) and No Weave (`--noweave`: 480i without combing, only the newest field with each line twice; made for the M64's Forced Progressive, where both fields carry the same lines), its menu Sound switches the left side, the right side, the sound repair and its mono trick on and off (build: see its first lines; without it ffplay is used) |
+| `tools/viewwin.swift` | plain video window for `avview4.py` that ignores plain keys; its menu Picture switches a CRT look on and off, drawn on the graphics chip (`avview4.py --crt` starts with it; recordings stay unfiltered) and No Weave (`--noweave`: 480i without combing, only the newest field with each line twice; made for the M64's Forced Progressive, where both fields carry the same lines), or Film Mode (`--film`: for programs that draw 30 or 24 whole pictures a second; two fields are shown together only when both come from the same picture, so all 480 lines without combing), its menu Sound switches the left side, the right side, the sound repair and its mono trick on and off; Full Screen (command-F, Esc to leave) shows only the game's picture, enlarged a whole number of times; its menu Help (command-?) says what every setting does (build: see its first lines; without it ffplay is used) |
 | `tools/hdrdump.py` | reads all six bytes of the frame-header entries, live |
 | `tools/exactmono.py` | exact sound of a game set to mono, for `avview4.py --exact` (card mode 0x06; tried in 240p only): both sides then carry the same sample, so every byte of it can be read. No red in the picture (green stands in), some lines come out wrong, no buttons shown. A few samples that look like picture data are told apart by their place and the samples around them |
 | `tools/exactsound.py` | sound from the card's exact mode 0x06: right channel complete, left channel's high byte |
