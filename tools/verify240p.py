@@ -5,9 +5,9 @@ Give any of the three grabs; each is taken with modegrab.py in a different card 
                 header's bytes, the length of an N64 frame in picture samples, the sound rate
   --conv FILE   card mode 0xF030=00 0xF039=04 (card converts; sync flags visible as levels): samples per line, lines per
                 field, 240p or 480i, the layout of a line
-  --flags FILE  card mode 0xF030=06 0xF039=00 (only pixel B's blue byte = the sync flags, exact): the flag values in use
+  --flags FILE  card mode 0xF030=06 0xF039=00 (pixel B's blue byte = the sync flags, exact; green and blue of A too, not used here): the flag values in use
 
-Expected for a 240p NTSC picture (measured 2026-12-20, M64 firmware 1.27.4, see docs/stream-format.md):
+Expected for a 240p NTSC picture (measured 2026-12-20, M64 firmware 1.27.4, and the same on 2026-12-23 with 1.27.5, see docs/stream-format.md):
   N64 frame 203,299 picture samples = 263 lines x 773; 6 header entries per N64 frame; ~800 sound entries per HDMI frame."""
 import argparse,zlib,numpy as np
 ap=argparse.ArgumentParser(); ap.add_argument('--tag'); ap.add_argument('--conv'); ap.add_argument('--flags'); A=ap.parse_args()
@@ -44,7 +44,7 @@ if A.tag:
 if A.conv:
     g=frames(A.conv).reshape(-1,4); y1=g[:,2].astype(np.int16); e=np.nonzero(y1>=30)[0]; v=y1[e]
     kind=np.where(v>110,2,np.where(v>=54,1,0)); 
-    for h in np.nonzero(kind==2)[0]: kind[h+1:h+6]=2
+    for h in np.nonzero(v==50)[0]: kind[max(h-5,0):h+1]=2       # the header: its last entry (level 50) and the five before it, however many controllers are plugged in
     lv=v[kind==0]; sm=lv>=47; sm[1:]&=lv[:-1]<45; st=np.nonzero(sm)[0]; sp=np.diff(st)
     print(' levels of pixel B (flags):',hist(lv))
     print(' samples between starts of horizontal sync:',hist(sp))

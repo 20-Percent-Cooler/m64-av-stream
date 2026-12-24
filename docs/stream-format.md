@@ -1,7 +1,8 @@
 # The stream format
 
 Measured 2026-12-19/20 on a ModRetro M64, firmware 1.27.4 (beta), NTSC, through an MS2131 capture card in
-pass-through. "Measured" below means counted in captured data; the checks are listed at the end.
+pass-through. "Measured" below means counted in captured data; the checks are listed at the end. Later findings carry their
+date; those of 2026-12-23 after 15:00 are from firmware 1.27.5 (beta).
 
 ## Carrier
 
@@ -67,10 +68,11 @@ bursts on several HDMI rows.
 - **Top of the frame.** The first dozen rows hold longer runs (255, 510, 765, 1,020 and up to about 1,900 slots):
   what the N64 produced during the HDMI vertical blanking, sent in one go. About 11,700 of a frame's 202,690
   picture entries are in the first 20 rows.
-- **The header** is six consecutive slots at the start of a run.
+- **The header** is six entries in consecutive slots at the start of a run, except in the top rows of the HDMI frame, where
+  they come one by one with picture entries between them (see "Frame header").
 - **Order is time order.** Reading the tagged entries in raster order, frame after frame, gives the N64's samples
-  in the order it produced them; nothing is repeated or reordered. (While a header sits in the top rows its
-  position against the picture samples jumps about; we did not work out why, and do not rely on headers.)
+  in the order it produced them; nothing is repeated or reordered. (The header is no exact mark in that order: see
+  "Frame header".)
 - **Per HDMI frame:** about 202,690 picture entries, 799 or 800 sound entries, 6 header entries: 19.6 % of the
   slots. The picture count varies by a few hundred from frame to frame, because the N64 runs at its own rate.
 
@@ -87,12 +89,12 @@ With these rules `tools/exactlock.py` predicts every entry's slot from the clock
   slots between them.
 - **Sound's place.** Sound sample k comes after floor(k x R + phase) picture samples. R is the picture rate divided by the
   sound rate: N x 773 / 3,094, with N the game's divider of the video clock (1,522 in the game used here).
-- **Some sound samples are left out.** In one paused game the stream lacked about 0.2 to 0.9 % of them, at times 20 to 60
+- **A sound sample equal to the one before is left out.** In one paused game the stream lacked about 0.2 to 0.9 % of them, at times 20 to 60
   in a frame; on another game screen none of 30,920. Everything after a missing one moves up by two units. The picture
   samples are complete. The ones left out are those equal to the sample before: in a recording of a game set to mono, no two
   neighbours among 44,260 pairs were the same, where chance would give about 250, and at the holes the value a smooth curve
   predicts lies a median of 1.5 from the sample before (43.7 at other places). So repeat the last sample to fill a hole:
-  nothing is lost. Measured in mono only, where both sides carry the same value.
+  nothing is lost. That count was made in mono, where both sides carry the same value; more under "Sound sample".
 - **Header.** It sits at picture sample 1 to 128 of an N64 frame (173 of 173 frames).
 
 Checked against the tags of three recordings: 98.2 %, 97.2 % and 92.6 % of the visible picture samples on exactly the
@@ -114,8 +116,8 @@ These picture samples were black, so their data bytes are 00:
 | flag bit | meaning | how it shows |
 |---|---|---|
 | 0 | field | never set in 240p; in 480i set for one whole field, clear for the next |
-| 1 | vertical blanking | set on whole lines; clear on lines 30-245 after vertical sync starts: a fixed window of the console, not the program's (see "Where the flags come from") |
-| 2 | horizontal blanking | set on the 133 samples of a line outside a fixed 640 (samples 114-753), not the program's window |
+| 1 | vertical blanking | set on whole lines; clear on lines 30-245 after vertical sync starts in the recordings of 2026-12-20, on lines that differ by program in those of 2026-12-23 (see "Where the flags come from") |
+| 2 | horizontal blanking | set on the 133 samples of a line outside 640 (samples 114-753), whatever the program's window |
 | 3 | vertical sync | three lines |
 | 4 | horizontal sync | 58 samples a line |
 | 5 | burst gate (or clamp) | 34 samples, starting 4 after horizontal sync ends; absent in the 12 lines around vertical sync (240p: lines 259-262 and 0-7) |
@@ -131,7 +133,7 @@ odd. (Measured 2026-12-23, firmware 1.27.5.)
 
 ### Where the flags come from
 
-We changed the N64's video registers from a test program while watching the flags (240p, one console). Lines are
+We changed the N64's video registers from a test program while watching the flags (240p, one console, 2026-12-20). Lines are
 counted from the start of vertical sync, samples from the start of horizontal sync.
 
 | register changed | picture | sync and burst gate flags | blanking flags |
@@ -146,11 +148,32 @@ counted from the start of vertical sync, samples from the start of horizontal sy
 
 So the sync and burst gate flags are the N64's own signals: they follow the program's registers as on a real
 console. The two blanking flags are not: vertical blanking is clear on lines 30-245 and horizontal blanking on 640
-samples of each line whatever the program sets and however long the field is. That fixed window is 640 x 216
-samples, and 640 x 3 = 1920, 216 x 5 = 1080, so our guess is that the blanking flags mark the area the console's
-own 1080p output shows. We have not tested that guess. Not tried: the console's menu settings, a PAL console.
+samples of each line whatever the program sets and however long the field is.
+
+**The vertical window is not always that one** (found 2026-12-23, going through all recordings again). Every recording of
+2026-12-20 has it on lines 30-245 (29-244 in the other 480i field). The NTSC recordings of 2026-12-23 have it on other lines, which differ by program.
+For our film player they are the picture lines the program sets; for the others we take them to be that:
+
+| program, 2026-12-23 | vertical blanking flag clear on lines |
+|---|---|
+| Episode I Racer, 480i (at 00:46 still with firmware 1.27.4, and later with 1.27.5) | 17-256 of the field measured, 240 lines |
+| our film player, 480i (V_VIDEO 0x023-0x203, as on 2026-12-20) | 17-256 of the field measured |
+| GoldenEye, 240p | 19-255 |
+| 240p Test Suite, 240p | 18-257 |
+
+The same film player shows both, and Racer's first recording was made before the firmware update, so neither the program nor
+that update explains it. A setting in the console's menu may be the cause; we did not note which ones differed.
+216 lines x 5 = 1080, so the window of 2026-12-20 may be the area the console's own 1080p output showed at that setting (a guess).
+A decoder should not take the picture area from this flag; the sync flags were the same in both.
+The horizontal flag was clear on the same 640 samples on both days.
 
 ### A line: 773 samples
+
+773 samples between sync starts in every NTSC program we recorded: in 85 frames of Racer in 480i, all 22,289 lines.
+The N64's line is 3,094 video clocks, which at four clocks a sample would be 773.5. The line does last all 3,094: the sound shows
+it. Counted in picture samples, sounds come every 253.586 samples (our test program) and 551.892 (Racer, GoldenEye); at 3,094 / 773 clocks a sample
+that is 1,015.00 and 2,209.00 clocks, whole numbers as the console's sound divider needs, while four clocks a sample would give 1,014.34 and
+2,207.57. So the last two clocks of each line bring no sample.
 
 Counted from the start of horizontal sync, in the picture area of a 240p frame (flag values in hex):
 
@@ -165,8 +188,8 @@ Counted from the start of horizontal sync, in the picture area of a 240p frame (
 
 ### A 240p frame: 263 lines, 203,299 samples
 
-Lines counted from the first vertical sync line. The vertical blanking flag is clear on lines 30-245 whatever the
-program does (see "Where the flags come from"); the burst gate lines are those of our test program's V_BURST
+Lines counted from the first vertical sync line, in a recording of 2026-12-20. The vertical blanking flag is clear on lines
+30-245 there, on other lines in later recordings (see "Where the flags come from"); the burst gate lines are those of our test program's V_BURST
 setting, which is the usual NTSC one.
 
 | lines | what | flags along the line |
@@ -178,8 +201,7 @@ setting, which is the usual NTSC one.
 | 246-258 | blanking | as 8-29 |
 | 259-262 | blanking, no burst gate | as 3-7 |
 
-263 x 773 = 203,299 picture samples per N64 frame. At 12.16 million samples a second that is the N64's video
-clock divided by four.
+263 x 773 = 203,299 picture samples per N64 frame, 59.826 frames and 12.163 million samples a second (48.681812 MHz x 773 / 3,094).
 
 ### 480i
 
@@ -189,13 +211,14 @@ A field is 262.5 lines: the gaps between vertical sync starts alternate between 
 field vertical sync starts in the middle of a line. Flag bit 0 tells the fields apart. 240p has none of this.
 
 In its 640x480 mode our test program draws picture on 240 lines of each field (lines 18-257 after the start of
-vertical sync; 17-256 in the other field), but the vertical blanking flag is clear only on lines 30-245 (29-244),
-as in 240p. So 12 lines at each end of a field carry picture samples with the vertical blanking flag set. The
+vertical sync; 17-256 in the other field), but on 2026-12-20 the vertical blanking flag was clear only on lines 30-245
+(29-244), as in 240p. So in these recordings 12 lines at each end of a field carry picture samples with the vertical blanking flag set. The
 flag-coloured screenshot below shows them: picture between the teal porches at the top and bottom.
 
 #### 480i line by line
 
-Measured on both fields of a converting-mode grab of the 640x480 test picture (`tools/linemap.py`). Lines are
+Measured on both fields of a converting-mode grab of the 640x480 test picture (`tools/linemap.py`, 2026-12-20; on
+2026-12-23 the vertical blanking flag was clear on all 240 picture lines of a field). Lines are
 counted from a vertical sync that starts at the start of a line; a frame is 525 lines and then repeats. Sample
 numbers count from the start of horizontal sync. "Normal line" = 58 samples of horizontal sync with composite
 sync, then the 34-sample burst gate 4 samples later.
@@ -231,6 +254,27 @@ and one serration per line (the last 58 samples).
 Limits: one console, one program, NTSC, firmware 1.27.4. The grab was in converting mode, where each flags byte is
 seen as one of about a dozen levels, not bit by bit; the flag names above come from matching those levels to
 exact pass-through grabs of the same picture, not from an exact grab of every line.
+
+### PAL
+
+Two European games on the same console, 2026-12-23: **794 samples a line, 313 lines** a field in a progressive picture (14,749 lines of a
+60-frame recording; one line start a field, in vertical sync, does not show in the card's converting mode), so 248,522 samples a
+field. Entries, tags, sound layout and flag levels are as in NTSC. The line is 3,178 clocks of the PAL video clock
+(49.656530 MHz), again two short of a whole number of four-clock samples (794.5). The rate this gives is 49.92 fields a second.
+Sounds came every 2,253.00 clocks, 22,040 a second. We did not map the lines one by one.
+
+### Scene changes
+
+A game can change its video timing between scenes. Episode I Racer sends, for 0.2 to 1.6 s at a scene change, a
+repeating pattern of vertical syncs 2, 2, 2, 2 and 260 lines apart, then normal 480i again. It is in the stream itself, not a capture fault: a
+decoder should wait for whole fields.
+
+### A known picture compared dot by dot
+
+The monoscope of the 240p Test Suite (240p, 320 wide), with the console's Dithering and Force Dithering off, was compared
+with the picture file it is made from (2026-12-23, red and green): **0 of 153,600 samples differ**. Two things have to be allowed
+for. The first 8 and last 7 of the 640 samples are blank on every line. And sample s shows picture column (s x 513) >> 10, not
+s / 2, because the program sets its horizontal scale to 0x201 instead of 0x200.
 
 ### Which picture columns the console shows
 
@@ -281,12 +325,13 @@ One 16-bit two's-complement stereo sample per entry:
 
 About 799.4 entries per HDMI frame with our test program, i.e. about 47,962 samples a second.
 **A sample equal to the one before it is not sent** (2026-12-23), so silence sends nothing at all. It isn't about zero: a test
-sound that stood at 5000, 3000, 257 and 0 for one second each sent every value once and then nothing for 1.001 s. "No
+sound that stood at 5000, -3000, 257 and 0 for one second each sent every value once and then nothing for 1.001 s. "No
 sound entry" means "unchanged", so a decoder has to hold the last value, not go to 0. In a 10 s recording of a silent screen (600 captured frames, 566 of them different) there was no sound
 entry, no unknown tag and no empty slot with data in it, only picture entries and the frame header; two shorter
 recordings in the card modes that show the other bytes had nothing else that came and went either. So there is no
-"still here" mark for the sound. In quiet passages the gaps between sound entries are whole multiples of the normal
-spacing (552 picture samples at 22 kHz), so the sound's beat runs on unsent. With a sound that moved only every 60 samples, all
+"still here" mark for the sound, and silence is not a lost signal. What does prove the signal is the picture entries: every line brings its sync and
+blanking marks, even when the screen is black. In quiet passages the gaps between sound entries are whole multiples of the normal
+spacing (551.9 picture samples at 22 kHz), so the sound's beat runs on unsent. With a sound that moved only every 60 samples, all
 entries were 60 spacings apart: that is not a new sound rate. A decoder gets the length of a pause by
 counting picture samples, which never stop, and repeats the last value for that long. HDMI info packets are not
 covered by this: the capture card may not pass them all on.
@@ -323,11 +368,12 @@ Six entries, tags A0 A1 A2 A3 A4 A8 (all six bytes read with `tools/hdrdump.py`,
   did not, in four tries of 0.7 to 1.3 s. The buttons keep
   their bits in this state, and the stick is not sent either: with a still picture, no value anywhere in the frame, picture entries
   included, followed it (port 2, four directions; on port 1 the header and everything outside the picture). In the card's converting mode 01 and 00 read the same here, so the mark needs one of the exact modes.
-- **A8 is most likely the N64's line length.** A green and A blue as one 16-bit number (the order the right sound
+- **A8 is the N64's line length.** A green and A blue as one 16-bit number (the order the right sound
   sample uses) are 0x0C16 = 3,094: the video clocks in an NTSC line (the N64's horizontal sync register holds 3,093,
   one less). A red = 4 is then the clocks per picture sample. 3,094 / 4 = 773.5, and the stream carries 773 samples a
-  line. With 48.681812 MHz / 3,094 / 263 the frame rate is 59.826 Hz (measured: 59.82). Not proven: no other line
-  length has been tried (PAL should read 0x0C6A = 3,178 if this is right).
+  line. With 48.681812 MHz / 3,094 / 263 the frame rate is 59.826 Hz (measured: 59.82). A PAL
+  game confirms it: all 25 of its headers checked read what 0C 6A = 3,178, the clocks of a PAL line, must give in the card's converting mode
+  (that mode can't tell 6A from 6B). Whether it follows the program's register or just the TV system is not known.
 - **B green = 80 means "a controller is connected"** in A0 to A3: when a wired controller was moved from port 2 to 3 to 4,
   the 80 went from A1 to A2 to A3, and it went off when the controller was unplugged.
 - **The header has room to spare.** All six bytes of every entry are readable, and 14 of the 36 have never been anything but 00, among them
@@ -336,7 +382,11 @@ Six entries, tags A0 A1 A2 A3 A4 A8 (all six bytes read with `tools/hdrdump.py`,
 - A blue and B blue were not read in 480i.
 
 The six are not always next to each other: in the top rows of an HDMI frame, where the console catches up after
-vertical blanking, picture entries can sit between them. None went missing in 1,790 headers.
+vertical blanking, they come one by one with picture entries between them. None went missing in 1,790 headers.
+
+A decoder that expects them in one piece can take a lone one for a sync mark. In 480i that happens at regular times: the N64 sends 59.94
+fields a second and HDMI 60 frames, so every 16.7 s the start of a field passes through those top rows. Our viewer broke a few fields each time until
+2026-12-23; with that fixed, three long stretches of 480i play (795 s) and about 270 s of a 240p game had none.
 
 The header is not an exact frame mark: it is sent at the start of the first burst after the N64 frame begins,
 0 to 127 samples late, in a pattern that repeats every 5 frames in 240p (gaps between headers of 203,324 four
@@ -347,7 +397,7 @@ times, then 203,198). The sync flags are the exact reference.
 | statement | check |
 |---|---|
 | tags and empty slots | white, black and colour-bar test pictures, uncompressed capture: every byte outside entries is exactly 0 |
-| 773 samples a line | 7,384 of 7,386 gaps between horizontal sync starts in a 30-frame grab; live, 935,789 of 935,867 lines over 60 s in 480i (the rest are where the capture lost a frame) |
+| 773 samples a line | all 22,289 lines of a 480i game (85 frames, 2026-12-23); 7,384 of 7,386 gaps between horizontal sync starts in a 30-frame grab; live, 935,789 of 935,867 lines over 60 s in 480i (the rest are where the capture lost a frame) |
 | 263 lines, 203,299 samples | 27 of 27 gaps between vertical sync starts = 263 lines; mean of 35 header gaps in a row = 203,299.03 +- 3.6 |
 | flag values | exact bytes in card mode 6 (only B blue delivered), positions from the converting mode |
 | sound layout | one channel at a time: a 30 Hz triangle at 0.9 full scale reads +-29,490 with steps of 73 or 74; a 400 Hz sine fits to the rounding limit |

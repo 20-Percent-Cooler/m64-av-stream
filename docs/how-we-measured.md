@@ -58,4 +58,4 @@ of each coefficient is not pinned. Green and red were also checked sample by sam
 `tools/hdrbytes.py tag.raw` and `tools/verify240p.py --tag tag.raw` on a tag-mode grab. `tools/hdrlog.py 1200
 out.npz` logs header positions live; it showed that the capture repeats a frame a few times a second (each repeat
 moves the header by -609 samples, one HDMI frame's worth against the N64 frame) and that headers in the top rows
-of an HDMI frame are erratic.
+of an HDMI frame are erratic: there the six entries come one by one, with picture entries between them.

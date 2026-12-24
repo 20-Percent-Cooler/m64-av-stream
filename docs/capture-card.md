@@ -38,6 +38,9 @@ what makes the card reload it; if it keeps happening, start the console with the
 With a capture card the name alone is enough: the card answers nothing beyond its EDID, and the console sends the
 stream.
 
+**Don't ask the card much while it captures.** Reading its registers over HID every two seconds cost lines: 78 wrong lines and 23
+broken fields in 20 s, against 29 and 1 without (2026-12-23).
+
 `tools/cardctl.py timing` shows what the card receives. Expect 1920x1080 (2200x1125), about 148.5 MHz, 60 Hz.
 
 ## Step 2: pass-through
@@ -102,7 +105,7 @@ bytes and Y1 is the Y of pixel B, which mixes tag and flags:
 
 (R, G, B = the red, green and blue bytes of the HDMI pixel.) For pixel B that makes Y1 = 0 for an empty slot, 38-49
 for a picture entry (the value tells the sync flags apart well enough to find sync), 57-86 for a sound entry and
-123 for the first header entry.
+123 or more for a header entry whose controller port is in use (the others read 48, 49 and, for the last, always 50: find the header by that one).
 
 The formula is fitted, not read from the chip. Against an exact full-colour grab of the same still picture it
 predicts the card's bytes exactly for 98.84 % of samples; the rest are one off in one byte. With 7-bit

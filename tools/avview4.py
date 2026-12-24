@@ -68,7 +68,7 @@ if not A.exact:
 _m=np.loadtxt(os.path.join(HERE,'..','data','convint.txt'))        # the card's conversion (see mklut.py), here as real numbers for the sound bytes
 CM=np.c_[_m[:9].reshape(3,3)/4096.0,[(_m[9]-2048)/4096.0,128+(_m[10]-2048)/4096.0,128+(_m[11]-2048)/4096.0]]; CI=np.linalg.inv(CM[:,:3]).astype(np.float32); CC=CM[:,3].astype(np.float32)
 import soundrate
-if A.pal: soundrate.PCLK=49656530/4                                         # PAL video clock, a sample every 4
+if A.pal: soundrate.PCLK=49656530/3178*794                                   # PAL video clock: 3,178 clocks and 794 samples a line
 from soundrate import SpacingRate,Resampler,PCLK,bridge
 METER=SpacingRate(); npos=0; RES=Resampler(auto=True)                                 # the game sets the sound rate: measured from the stream
 live=not A.file
@@ -172,7 +172,10 @@ if live:
         while vid.poll() is None:
             time.sleep(0.05); now=time.time(); gap=now-alive[0]
             if gap<0.3:
-                if lost[0]: lost[0]=False; due[0]=now+1.5; print('%.1f s: N64 lines are back'%(now-t0),file=sys.stderr,flush=True)
+                if lost[0]:
+                    lost[0]=False; due[0]=now+1.5
+                    with alock: RES.settle()                                # the first moments after a reset are uneven: no reason for a longer sound delay
+                    print('%.1f s: N64 lines are back'%(now-t0),file=sys.stderr,flush=True)
                 continue
             if not lost[0]: lost[0]=True; again_at=alive[0]+0.5; print('%.1f s: no N64 lines: notice shown'%(now-t0),file=sys.stderr,flush=True)
             with vlock:

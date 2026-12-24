@@ -3,7 +3,7 @@ and the level runs of a picture line (level 47/48 = horizontal sync, 42 = burst 
 import sys,numpy as np
 FB=1920*1080*2; g=np.fromfile(sys.argv[1],np.uint8,count=FB*6,offset=FB*4).reshape(-1,4); y1=g[:,2]
 e=np.nonzero(y1>=30)[0]; v=y1[e].astype(int); keep=(v<=53)
-for h in np.nonzero(v>110)[0]: keep[h:h+6]=False
+for h in np.nonzero(v==50)[0]: keep[max(h-5,0):h+1]=False      # the header: its last entry (level 50) and the five before it
 lv=v[keep]; ya=g[e,0][keep].astype(int); cb=g[e,1][keep].astype(int)
 st=np.nonzero((lv[1:]>=47)&(lv[:-1]<45))[0]+1; d=np.diff(st); print('line lengths:',dict(zip(*[x.tolist() for x in np.unique(d,return_counts=True)])))
 v0=[s for s in st if lv[s]==49][0]; LW=int(np.median(d)); N=263

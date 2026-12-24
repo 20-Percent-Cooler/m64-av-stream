@@ -14,12 +14,12 @@ What we measured and want confirmed, for an NTSC console showing a 240p picture:
 | frame header | 6 entries per N64 frame: tags A0 A1 A2 A3 A4 A8, last one with data 0C 04 |
 | sound entries per HDMI frame | 799-800 (program dependent) |
 
-The picture area (which lines and samples have blanking flags clear) depends on the video settings of the program
-on screen. The line and frame lengths should not, but that is one of the things worth checking with other programs.
+The lines with the vertical blanking flag clear differ: 30-245 in the output below, others in later recordings
+(19-255 with GoldenEye) ([stream-format.md](stream-format.md), "Where the flags come from"). The line and frame lengths were the same in every 240p NTSC program we recorded; other programs are worth checking.
 
 ## Before you start
 
-- **Console:** ModRetro M64, firmware 1.27.4 (beta channel) in our case. Our settings: Low Latency **off** (HDMI at
+- **Console:** ModRetro M64, firmware 1.27.4 (beta channel) in our case; 1.27.5 gave the same lengths. Our settings: Low Latency **off** (HDMI at
   a fixed 60 Hz), overclocking on its "extreme" setting. We have not tried other settings; if your numbers differ,
   these are the first things to compare.
 - **Card:** MS2130 / MS2131 chip, on a USB 3 port, HDMI straight from the console (no splitter or scaler between).
@@ -95,6 +95,8 @@ Notes for reading it:
   late; the mean over many gaps in a row is the frame length. A gap far from 203,299 marks a frame the capture lost.
 - If the header entries read `[00 00 BA A0] ... [11 04 00 A8]` instead of `80` and `0C`, the card is not in
   pass-through (its settings were dropped when the signal came back): run `tools/rawmode.py on` and grab again.
+- Versions of the script before 2026-12-23 showed one line of 772 a frame when a second controller was plugged in: the
+  script took a picture sample for part of the header. The stream has 773.
 - The two odd line lengths (324, 728) are the cut line at the start of the grab and one lost frame.
 - In the converting mode the flags show as levels: 38 = no flags or blanking only, 39 = vertical + horizontal
   blanking, 42 = burst gate, 47-49 = horizontal sync (49 on vertical sync lines), 46 = composite sync held through

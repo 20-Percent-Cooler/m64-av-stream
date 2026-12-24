@@ -1,8 +1,9 @@
 """Sound rate of the stream, and playback at a steady 48 kHz (used by avview4.py).
 
 The console sends sound at whatever rate the game set (47,962 a second with our test program, about 32,000 with a game we
-tried). RateMeter works it out from the stream itself: picture samples come at a fixed pace, so sound samples per picture
-sample gives the rate, and data lost in the capture (which takes both along) doesn't bend it as a wall clock would.
+tried). SpacingRate works it out from the stream itself: picture samples come at a fixed pace, so the picture samples from one
+sound to the next give the rate, and data lost in the capture (which takes both along) doesn't bend it as a wall clock would.
+(RateMeter, used before, counts sounds: too few, because a sound equal to the one before isn't sent.)
 Resampler turns that rate into 48 kHz and trims its speed by up to 0.5 % to keep the queue at its target length. With auto=True it
 works the target out: what the queue came to lack at its emptiest in the last minute, and 8 ms more. The stream itself delivers sound
 within 1 ms of its even place (the rows at the top of an HDMI frame that are nearly full, catching up on the blank ones); the rest
@@ -33,6 +34,9 @@ class Resampler:
         self.auto=auto; self.need=[]; self.low=9.0; self.lookat=0.0; self.ranout=0.0; self.dry=0; self.calm=0.0; self.late=None      # calm: from when on hiccups count; those of a program starting up don't
         if auto: self.TARGET,self.LIMIT=0.06,0.25
         self.q=np.zeros((0,2),np.float32); self.pos=1.0; self.on=False; self.err=0.0; self.filled=0; self.dropped=0
+    def settle(self):
+        """The source starts anew (console reset): its first 8 s of sound don't count as hiccups, as at the program's start. The target stays."""
+        self.calm=0.0; self.ranout=0.0; self.late=None; self.low=9.0
     def push(self,pcm,rate):
         if self.auto and self.ranout:                                      # it ran dry and here is more: how much was missing? A long wait is a source that was silent
             miss=time.monotonic()-self.ranout; self.ranout=0.0

@@ -5,7 +5,7 @@ channel's 16 bits arrive as sent, but no tags and no sync flags. So the place of
 (exactlock.py). To start, the card shows a frame or more in mode 06, which has the sync flags; the lock taken there is
 carried on through mode 04. If it is lost (console restarted, another sound rate) the viewer goes back to mode 06 by itself.
 The left channel's high byte isn't in this mode: the right channel plays in both ears. 480i: use avview4.py.
-The console leaves out sound samples now and then; that moves everything after it, and is found by the odd bytes only sounds
+The console doesn't send a sound sample equal to the one before; that moves everything after it, and is found by the odd bytes only sounds
 have. The console's own menu uses odd bytes too, so while it is open the picture stands still (avview4.py shows the menu).
 Each complete field is shown once, each line twice. Card registers are set here and restored on exit.
 usage: avview5.py [--file grab.raw (mode 06 frames first, then mode 04)] [--png out.png] [--snap live.png] [--wav out.wav] [--mute] [--full] [--nowin]"""

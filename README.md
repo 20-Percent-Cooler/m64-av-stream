@@ -6,7 +6,7 @@ signal. This repository describes that stream as we measured it, and holds the t
 a cheap USB capture card, so that someone else can check our numbers, the 240p timings above all.
 
 Unless the text says otherwise, everything here was measured on one console (firmware 1.27.4, beta channel, NTSC)
-on 2026-12-19/20 with one capture card. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
+on 2026-12-19/20 with one capture card. Later additions (to 2026-12-23, partly with firmware 1.27.5) carry their date. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
 
 ![The 480i test pattern decoded, with the whole line shown and coloured by sync flags](docs/img/colors480i-full-line-flags.png)
 
@@ -23,12 +23,13 @@ on 2026-12-19/20 with one capture card. Nothing comes from ModRetro documentatio
   red) and a flags byte (in blue). Tags: picture sample, sound sample, frame header, or nothing.
 - **Picture sample.** Red, green and blue plus seven sync flags: the N64's digital video bus. 7 bits a colour with the
   M64's 7-Bit Color setting on, 8 with it off. 773 samples a line.
+- **PAL.** 794 samples a line, 313 lines a field (measured with two European games on the same console).
 - **240p.** 263 lines x 773 samples = **203,299 picture samples per N64 frame**, 640 of each line visible.
 - **480i.** Fields of 263 and 262 lines in turn (262.5 x 773 = 202,912.5 samples a field), with half-line
   equalising pulses in the flags and a field flag. Every line of a 480i frame is listed in
   [docs/stream-format.md](docs/stream-format.md) ("480i line by line"), with the picture columns the console shows.
 - **Sound sample.** One 16-bit stereo sample per entry, spread over four bytes; about 47,962 a second with the test
-  program we ran.
+  program we ran, 22,038 and 31,985 with games. A sample equal to the one before it is not sent, so silence sends nothing.
 - **Use of the link.** About 203,500 of the 1,036,800 entry slots of an HDMI frame carry something (19.6 %).
 
 The full description is in [docs/stream-format.md](docs/stream-format.md). How each finding was reached, and what you would need to repeat the ones beyond timing, is in
@@ -84,7 +85,7 @@ real AV adapter handles these settings, nor what they do to the normal HDMI pict
 | `tools/modegrab.py` | grab N frames in a given card mode, then put the card back |
 | `tools/verify240p.py` | **print the timings from grabs**: samples per line, lines per frame, frame length, header, flags, sound rate |
 | `tools/avview4.py` | live viewer locked on the stream's sync flags: 240p and 480i, NTSC and PAL (it changes over by itself), full colour, sound; `--full` shows the whole line, `--flags` colours it by sync flags; `--file` / `--png` make a still from a grab |
-| `tools/avview5.py` | live viewer for the card's exact full-colour mode (0xF030 = 0x00): exact picture, exact right sound channel in both ears. 240p NTSC only; `avview4.py` does 480i |
+| `tools/avview5.py` | live viewer for the card's exact full-colour mode (0xF030 = 0x04): exact picture, exact right sound channel in both ears. 240p NTSC only; `avview4.py` does 480i |
 | `tools/exactlock.py` | what `avview5.py` uses to place every sample by counting, as that mode has no tags or sync flags |
 | `tools/sounddec.py` | the quick sound decoder for the card's converting mode, used by `avview4.py` when `soundlive` isn't built and with `--file`. Both channels are approximate: against a clean soundtrack put through the card's formula about 13 % of the right samples and 31 % of the left were wrong, mostly by one step of 256 or a few, heard as static (`avview4.py --mono` plays the right in both ears) |
 | `tools/padview.py` | reads the four controllers' buttons from the header for `avview4.py` and draws them |
@@ -95,7 +96,7 @@ real AV adapter handles these settings, nor what they do to the normal HDMI pict
 | `tools/exactsound.py` | sound from the card's exact mode 0x06: right channel complete, left channel's high byte |
 | `tools/soundlive.c`, `tools/soundlive.py` | takes most of the static out of the live sound in `avview4.py`: the card's converting mode blurs the sound bytes. Best with a game set to mono: both sides then carry the same sample, which it notices and uses (build: see the first lines of the `.c`; without it the static stays) |
 | `tools/sndplay.c` | plays the sound for `avview4.py` with about 0.03 s of delay; without it ffmpeg does, which held 0.17 to 0.37 s here (build: see its first lines) |
-| `tools/soundrate.py` | measures the sound rate from the stream (the game sets it) and resamples to 48 kHz for `avview4.py` |
+| `tools/soundrate.py` | measures the sound rate from the stream (the game sets it), resamples to 48 kHz for `avview4.py` and keeps the sound waiting no longer than needed (20 to 100 ms) |
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
 | `tools/mklut.py` | builds the colour tables `avview4.py` needs, for 7-bit and 8-bit colour (once, about a minute) |
 | `tools/hdrbytes.py`, `tools/hdrlog.py`, `tools/syncmap.py`, `tools/gainprobe.py` | smaller probes used along the way |
@@ -108,17 +109,18 @@ All writes to the card go to the chip's memory, never its flash: unplugging the 
 
 ## What is not known or not tested
 
-- PAL consoles and PAL modes. We saw no flag that could mean PAL, but we had no PAL signal.
+- PAL consoles. We ran two PAL games on one console and looked at the line and field lengths, the sound rate and the header's
+  last entry only. `avview5.py`, `avview4.py --exact` and `m64rec.py` are for NTSC.
 - Where the analog stick is, if it is sent at all: the header carries every button of all four controllers, but not the stick.
-  The last entry looks like the N64's line length (docs/stream-format.md, "Frame header").
-- Why the two blanking flags mark a fixed 640 x 216 window (lines 30-245). They do not follow the program's video
-  registers (tested); 640 x 3 = 1920 and 216 x 5 = 1080 suggest the console's own 1080p window (not tested).
+- What sets the vertical blanking flag. On 2026-12-20 it was clear on lines 30-245 whatever the program did; on 2026-12-23,
+  with the same firmware at first, the lines differed by program and look like its own picture lines (docs/stream-format.md, "Where the flags come from").
 - Whether a real AV adapter does more than carry the name (for example, answer the console over DDC). With a
   capture card the name alone is enough.
 - The card's colour conversion is fitted, not read from the chip: 98.8 % of measured samples follow the formula
   exactly, the rest are one off in one byte. See [docs/capture-card.md](docs/capture-card.md).
-- The N64's line is usually given as 773.5 samples; we count exactly 773 between sync starts with our test program.
-  Whether that is the program's video settings or the console is open: a reason to have it checked.
+- The N64's NTSC line is usually given as 773.5 samples (3,094 clocks, four a sample); we count exactly 773 between sync
+  starts in every program we recorded, and 794 instead of 794.5 in PAL. The line still lasts all its clocks
+  (docs/stream-format.md, "A line"). Whether a real N64's bus has the same 773 we have not measured.
 - Other MS2130 / MS2131 cards may ship with other firmware; the register addresses are the chip's, the defaults may differ.
 
 ## Licence

@@ -5,8 +5,8 @@ Needed because the capture card's exact full-colour mode (0xF030=04) has no tags
 - a block goes out once 12 more blocks (1,536 units) have come in behind it, 67 active slots later. Slots carry on over the end of
   the HDMI frame, so a block can be cut in two there; what piles up in the 45 blank rows follows in the next frame's top rows,
   one block after the other with 0-21 slots between them;
-- sound sample k comes after floor(k R + phase) picture samples, R = picture rate / sound rate, exactly. The console leaves one
-  out now and then (up to 30 a frame seen, none in other scenes): missing() finds those;
+- sound sample k comes after floor(k R + phase) picture samples, R = picture rate / sound rate, exactly. The console doesn't
+  send a sound equal to the one before (up to 30 a frame seen, none in other scenes): missing() finds those;
 - the frame header sits at sample 1-128 of a field: lost() counts lost capture frames by it.
 Small leftovers (a few slots) are corrected per block by what the frame shows."""
 import copy
