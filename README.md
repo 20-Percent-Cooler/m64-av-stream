@@ -6,7 +6,7 @@ signal. This repository describes that stream as we measured it, and holds the t
 a cheap USB capture card, so that someone else can check our numbers, the 240p timings above all.
 
 Unless the text says otherwise, everything here was measured on one console (firmware 1.27.4, beta channel, NTSC)
-on 2026-12-19/20 with one capture card. Later additions (to 2026-12-23, partly with firmware 1.27.5) carry their date. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
+on 2026-12-19/20 with one capture card. Later additions (to 2026-12-23, partly with firmware 1.27.5) carry their date. No ModRetro source or firmware is included; where we are not sure, the text says so.
 
 ![The 480i test pattern decoded, with the whole line shown and coloured by sync flags](docs/img/colors480i-full-line-flags.png)
 

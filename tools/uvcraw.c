@@ -92,6 +92,7 @@ static long long gBytes, gFrames, gErrHdr, gXfers, gXmin = 1LL << 40, gXmax;
 static int gLastFid = -1;
 static size_t gLag = 2u << 20;     /* --backlog */
 static volatile int gCmd;           /* --ctl: 1 exact, 2 conv, 3 setup; done by the main loop */
+static volatile int gExact;         /* the card is in the exact mode (--ctl exact): --pack marks its pieces with it */
 static long long gLimit = -1;
 
 /* as root (needed to take the card from macOS): FIFOs and /dev/null only, never a file that a wrong name would overwrite */
@@ -162,6 +163,7 @@ static int setName(const char *name) {
 static int setCard(const char *mode) {
     static const int on[][2] = {{0xF6B0, 0x00}, {0xF6BE, 0x11}, {0xF6BF, 0x11}, {0xF65C, 0x10}, {0xF65E, 0x10}, {0xF600, 0x80}};
     int regs[12][2], n = 0;
+    gExact = 0;     /* every mode set here ends the exact mode, also when the card is set up again after a reset */
     if (!strcmp(mode, "off")) { int o[][2] = {{0xF039, 0xA4}, {0xF030, 0x10}, {0xF600, 0x01}}; for (int i = 0; i < 3; i++) { regs[n][0] = o[i][0]; regs[n++][1] = o[i][1]; } }
     else {
         for (int i = 0; i < 6; i++) { regs[n][0] = on[i][0]; regs[n++][1] = on[i][1]; }
@@ -270,7 +272,7 @@ static int readerGone(void) {      /* nobody reads any more: the end, or (--serv
     fprintf(stderr, "uvcraw: the reader has gone\n"); return 0;
 }
 /* --pack: the slots in use, a piece at a time */
-static int gPack; static volatile int gExact;
+static int gPack;
 static void *packWriter(void *a) {
     (void)a;
     const size_t piece = (size_t)(FB / gK) & ~(size_t)3;
@@ -302,6 +304,22 @@ static void *packWriter(void *a) {
         if (fwrite(h, 1, sizeof h, gOut) != sizeof h || fwrite(o, 1, n, gOut) != n || fflush(gOut)) if (readerGone()) return NULL;
     }
 }
+/* at the end: the thread that empties the ring may sit in fwrite because its reader has stopped reading (and not closed the pipe).
+ * It gets as long as it needs while the ring moves on, and 2 s when it doesn't; 0: it is stuck, and exit() would wait for it too */
+static volatile int gRingDone;
+static void *(*gRingFn)(void *);
+static void *ringThread(void *a) { gRingFn(a); gRingDone = 1; return NULL; }
+static int endRing(pthread_t t) {
+    unsigned long long at = gRd; double t0 = now();
+    while (!gRingDone) {
+        pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu);
+        usleep(10000);
+        if (gRd != at) { at = gRd; t0 = now(); }
+        else if (now() - t0 > 2) { fprintf(stderr, "uvcraw: the reader takes nothing any more: ending without it\n"); return 0; }
+    }
+    pthread_join(t, NULL); return 1;
+}
+static void leave(int code) { if (gFlog) fflush(gFlog); _exit(code); }     /* without exit()'s flushing of the stuck output */
 static void *writer(void *a) {
     (void)a;
     for (;;) {
@@ -651,7 +669,7 @@ static void LIBUSB_CALL onXfer(struct libusb_transfer *t) {
 
 /* ---------------------------------------------------------------- the card: open, stream, close (again after a re-connect) */
 static unsigned char gPc[48]; static int gPl; static unsigned gMaxPay;
-static struct libusb_transfer *gX[MAXXFER];
+static struct libusb_transfer *gX[MAXXFER]; static unsigned gXCap[MAXXFER];      /* the size of each one's buffer */
 static int openCard(int info, int fmt, int frm, const char *name, const char *card) {
     gVcIf = gVsIf = gEp = -1;
     H = libusb_open_device_with_vid_pid(NULL, VID, PID);
@@ -716,8 +734,13 @@ static int openCard(int info, int fmt, int frm, const char *name, const char *ca
 static int startXfers(void) {
     libusb_clear_halt(H, gEp);   /* a run stopped mid-transfer can leave the endpoint stalled */
     gLost = 0;
+    if (gInFlight > 0) { memset(gX, 0, sizeof gX); gInFlight = 0; }     /* some never came back from the card that went away: leave them alone, take new ones */
     for (int i = 0; i < gNx; i++) {
-        if (!gX[i]) { gX[i] = libusb_alloc_transfer(0); gX[i]->buffer = malloc(gMaxPay); }
+        if (!gX[i]) { gX[i] = libusb_alloc_transfer(0); gXCap[i] = 0; if (!gX[i]) { fprintf(stderr, "uvcraw: out of memory\n"); return -1; } gX[i]->buffer = NULL; }
+        if (gXCap[i] < gMaxPay) {     /* a card opened again can ask for larger pieces than before */
+            unsigned char *b = realloc(gX[i]->buffer, gMaxPay); if (!b) { fprintf(stderr, "uvcraw: out of memory\n"); return -1; }
+            gX[i]->buffer = b; gXCap[i] = gMaxPay;
+        }
         libusb_fill_bulk_transfer(gX[i], H, gEp, gX[i]->buffer, gMaxPay, onXfer, NULL, 1000);
         int r = libusb_submit_transfer(gX[i]);
         if (r) { fprintf(stderr, "uvcraw: submit: %s\n", libusb_error_name(r)); return -1; }
@@ -798,7 +821,7 @@ int main(int argc, char **argv) {
         FILE *f = fopen(from, "rb"); if (!f) { perror(from); return 1; }
         gRing = malloc(RING); signal(SIGPIPE, SIG_IGN); signal(SIGINT, onsig); signal(SIGTERM, onsig);
         if (gServe && out) gOutPath = out; else gOut = stdout;
-        pthread_t wt, ct; pthread_create(&wt, NULL, packWriter, NULL);
+        pthread_t wt, ct; gRingFn = packWriter; pthread_create(&wt, NULL, ringThread, NULL);
         if (ctl) { FILE *cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; } pthread_create(&ct, NULL, control, cf); }
         static unsigned char b[15360]; long long n = 0, np = 0; double t0 = now();
         while (!gStop) {
@@ -808,7 +831,8 @@ int main(int argc, char **argv) {
             double ahead = t0 + n / (60.0 * FB) - now(); if (ahead > 0.001) usleep((useconds_t)(ahead * 1e6));
             if (n / (300LL * FB) > np) { np = n / (300LL * FB); fprintf(stderr, "uvcraw: %.0f s: replay, backlog skipped %lld MB, waiting %llu KB\n", now() - t0, gSkip >> 20, (gWr - gRd) >> 10); }
         }
-        pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu); return 0;
+        if (!endRing(wt)) leave(0);
+        return 0;
     }
     if (from) {      /* test the decoder offline: a saved grab (whole frames, no headers) through the live path */
         if (!gDecode) { fprintf(stderr, "uvcraw: --from needs --decode\n"); return 2; }
@@ -838,11 +862,12 @@ int main(int argc, char **argv) {
     signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGPIPE, SIG_IGN);
     gRing = malloc(RING);
     pthread_t wt, pt, at; int hasPt = 0, hasAt = 0;
+    gRingFn = gDecode ? decoder : gPack ? packWriter : writer;
+    pthread_create(&wt, NULL, ringThread, NULL);
     if (gDecode) {
-        pthread_create(&wt, NULL, decoder, NULL);
         pthread_create(&pt, NULL, picWriter, NULL); hasPt = 1;
         if (gApipe) { pthread_create(&at, NULL, audWriter, NULL); hasAt = 1; }
-    } else pthread_create(&wt, NULL, gPack ? packWriter : writer, NULL);
+    }
     if (startXfers()) return 1;
     if (ctl) {     /* opened for reading and writing: a FIFO then has no end when a sender closes it */
         FILE *cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; }
@@ -855,7 +880,7 @@ int main(int argc, char **argv) {
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
         double t = now();
         if (gCmd) {
-            if (gCmd == 3) { if (card) setCard(card); gExact = 0; }
+            if (gCmd == 3) { if (card) setCard(card); }
             else if (card && !strcmp(card, "conv")) { cardWrite(0xF039, gCmd == 1 ? 0x00 : 0x04); cardWrite(0xF030, gCmd == 1 ? 0x04 : 0x00); gExact = gCmd == 1; }
             gCmd = 0;
         }
@@ -900,15 +925,15 @@ int main(int argc, char **argv) {
         }
     }
     if (H) stopXfers();
-    pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu);
     pthread_mutex_lock(&gPubMu); pthread_cond_broadcast(&gPubCv); pthread_mutex_unlock(&gPubMu);
     pthread_mutex_lock(&gAMu); pthread_cond_broadcast(&gACv); pthread_mutex_unlock(&gAMu);
-    pthread_join(wt, NULL);
+    int ended = endRing(wt);
     (void)hasPt; (void)hasAt;     /* the output threads may sit in open() waiting for a reader: not joined */
     if (H) closeCard(keep);
     libusb_exit(NULL);
     if (nReset || nRestart || nReopen) fprintf(stderr, "uvcraw: recovered: card settings put back %lld times, stream restarted %lld times, card re-opened %lld times\n", nReset, nRestart, nReopen);
     fprintf(stderr, "uvcraw: repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB; %lld bytes, %lld frames, %lld transfers (bytes min %lld avg %lld max %lld)\n",
             gDups, gDrop >> 20, gSkip >> 20, gBytes, gFrames, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
+    if (!ended) leave(0);
     return 0;
 }
