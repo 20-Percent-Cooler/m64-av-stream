@@ -36,7 +36,7 @@ has 960 x 1080 = 1,036,800 entry slots.
     +---------+---------+---------+       +---------+---------+---------+
       data      data      data              TAG       0 *       flags / data
 
-    picture:  A = red, green, blue of one N64 sample (7 bits each)      B red = 0x80, B blue = sync flags
+    picture:  A = red, green, blue of one N64 sample (7 or 8 bits each) B red = 0x80, B blue = sync flags
     sound:    A green:A blue = right sample, A red = left low byte      B red = 0xC0, B blue = left high byte
     header:   A = 00 00 00 (first four: red = buttons; last: green 0C, blue 16, red 04)  B red = 0xA0..0xA8, B blue = buttons   (* B green = 0x80: controller connected)
     nothing:  all six bytes 00
@@ -108,7 +108,7 @@ These picture samples were black, so their data bytes are 00:
 
 | byte | holds |
 |---|---|
-| A red, A green, A blue | 7-bit colour in the upper bits (values are always even) |
+| A red, A green, A blue | colour. With the M64's 7-Bit Color setting on: 7 bits, in the upper bits (values are always even). With it off: 8 bits (see below) |
 | B blue | sync flags |
 
 | flag bit | meaning | how it shows |
@@ -122,7 +122,11 @@ These picture samples were black, so their data bytes are 00:
 | 6 | composite sync | with horizontal sync; in vertical sync lines the whole line except a 58-sample serration |
 | 7 | never seen set | |
 
-This is the Nintendo 64's digital video bus (7-bit RGB plus sync signals) passed on sample by sample.
+With 7-Bit Color on, this is the Nintendo 64's digital video bus (7-bit RGB plus sync signals) passed on sample by
+sample. With it off, the M64 sends one more bit per colour than that bus has: in a smoothed picture (Dithering or Force
+Dithering on) red and green took every value from 0 to 248, odd ones included; blue had odd values too, but we could
+not read it as exactly. Without smoothing the switch adds nothing: Episode I Racer then keeps to 32 levels per colour,
+5 bits. (Measured 2026-12-23, firmware 1.27.5.)
 
 ### Where the flags come from
 

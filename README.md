@@ -5,8 +5,8 @@ sends the Nintendo 64's raw digital video and sound instead, packed into the pix
 signal. This repository describes that stream as we measured it, and holds the tools to capture and decode it with
 a cheap USB capture card, so that someone else can check our numbers, the 240p timings above all.
 
-Everything here was measured on one console (firmware 1.27.4, beta channel, NTSC) on 2026-12-19/20 with one
-capture card. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
+Unless the text says otherwise, everything here was measured on one console (firmware 1.27.4, beta channel, NTSC)
+on 2026-12-19/20 with one capture card. Nothing comes from ModRetro documentation or source; where we are not sure, the text says so.
 
 ![The 480i test pattern decoded, with the whole line shown and coloured by sync flags](docs/img/colors480i-full-line-flags.png)
 
@@ -21,8 +21,8 @@ capture card. Nothing comes from ModRetro documentation or source; where we are 
 - **Carrier.** Standard 1920x1080 at 60 Hz (2200x1125 total, 148.5 MHz). The pixel values are data, not a picture.
 - **Entries.** Two neighbouring HDMI pixels form one entry: pixel A holds three data bytes, pixel B a tag byte (in
   red) and a flags byte (in blue). Tags: picture sample, sound sample, frame header, or nothing.
-- **Picture sample.** 7 bits each of red, green and blue plus seven sync flags: the N64's digital video bus as it
-  is. 773 samples a line.
+- **Picture sample.** Red, green and blue plus seven sync flags: the N64's digital video bus. 7 bits a colour with the
+  M64's 7-Bit Color setting on, 8 with it off. 773 samples a line.
 - **240p.** 263 lines x 773 samples = **203,299 picture samples per N64 frame**, 640 of each line visible.
 - **480i.** Fields of 263 and 262 lines in turn (262.5 x 773 = 202,912.5 samples a field), with half-line
   equalising pulses in the flags and a field flag. Every line of a 480i frame is listed in
@@ -42,6 +42,32 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
   sold as "USB3.0 Capture"), on a USB 3 port. Its registers are reachable over USB HID, which is what makes this work.
 - macOS for the grabber (`tools/rawgrab.swift`, AVFoundation). The Python tools are not tied to macOS.
 - Python 3.11 with `numpy`, `hidapi` (imported as `hid`) and `Pillow`; `ffplay` (from ffmpeg) for the live viewers.
+
+## Which M64 video settings to use
+
+Several switches in the M64's video menu change the raw stream too, at once and without a reset. Our suggestions:
+
+| setting | like a real N64 | raw picture, for measuring | what it does to the stream |
+|---|---|---|---|
+| Dithering | on | off | smooths the N64's dither pattern, only in programs that ask for it (Super Mario 64 and GoldenEye do; Episode I Racer and the 240p Test Suite don't) |
+| Force Dithering | off | off | the same smoothing in every program we tried |
+| Anti-Aliasing | on | off | softens the edges of 3D shapes, and blends the first and last picture line with the border |
+| Divot | on | off | small corrections on those same edges |
+| 7-Bit Color | on | on | on: the lowest bit of each colour is cut off. Off: 8-bit colour, which only shows when something smooths the picture |
+| Forced Progressive | off | off | 480i only. On: both fields carry the same lines. Episode I Racer lost half its vertical detail; other games may not (below) |
+| Bilinear, Noise Filter, Deblur | either | either | not one pixel changed in our test scene |
+
+For the smoothest colour, turn Force Dithering on and 7-Bit Color off; `avview4.py` notices and shows all 8 bits. If
+480i combing bothers you, leave Forced Progressive off and use the viewer's No Weave instead.
+
+What Forced Progressive costs should depend on how a 480i game draws. One that keeps a full 480-line picture in memory
+loses every second line. One that only ever draws 240 lines at a time has little to lose. We tested one game, Episode I
+Racer, which sends 480 different lines with the setting off. 240p games have no second set of lines to lose.
+
+The effects were measured on 2026-12-23 with firmware 1.27.5 (beta, NTSC): the filters mostly in one still scene of
+Super Mario 64, Forced Progressive in Episode I Racer. "Like a real N64" is our reasoning (the N64 does this smoothing
+itself when a game asks for it, and its video bus is 7-bit), not a comparison with a console. We have not tested how a
+real AV adapter handles these settings, nor what they do to the normal HDMI picture.
 
 ## The tools
 

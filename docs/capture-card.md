@@ -105,9 +105,14 @@ for a picture entry (the value tells the sync flags apart well enough to find sy
 123 for the first header entry.
 
 The formula is fitted, not read from the chip. Against an exact full-colour grab of the same still picture it
-predicts the card's bytes exactly for 98.84 % of samples; the rest are one off in one byte. Because the N64's
-colours are 7-bit, a table (`tools/mklut.py`) can turn Y, Cb, Cr back into R, G, B: 98.3 % of samples matched an
-exact grab in all three colours (about two thirds of the misses were sound entries counted as colours by that
+predicts the card's bytes exactly for 98.84 % of samples; the rest are one off in one byte. With 7-bit
+colours (the M64's 7-Bit Color setting on), a table (`tools/mklut.py`) can turn Y, Cb, Cr back into R, G, B: 98.3 % of
+samples matched an exact grab in all three colours (about two thirds of the misses were sound entries counted as colours by that
 check). 1.9 % of the possible colours share their converted value with another colour and cannot be told apart.
+
+With 7-Bit Color off the colours have 8 bits, and about four of them share each converted value. `mklut.py 8` makes a
+second table with their mean: 98-99 % of samples were within one step of an exact grab in red and green (blue not
+checked), against 86-88 % with the 7-bit table. `avview4.py` picks the table by itself.
+
 Sound bytes use all 8 bits, so sound through this mode is approximate; `tools/exactsound.py` takes it from mode 0x06
 instead, finding the sound entries without tags.
