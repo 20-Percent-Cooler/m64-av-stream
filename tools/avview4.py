@@ -366,7 +366,7 @@ def filmstep():      # a field is complete, the one before it still whole in the
     else: np.copyto(fbuf,flat); fok=True; fheld=0; fshown+=1
     fcomb=c
 # lock state carried from one captured frame to the next
-prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False; swi=0                                  # swi: pieces in a row with lines of the other standard
+oddf=[]; prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False; swi=0                                  # swi: pieces in a row with lines of the other standard
 lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
 R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=idle=0.0; behind=caught=waitmax=0
 if live:
@@ -423,8 +423,12 @@ while True:
     if not A.exact: kind=np.where(y1>110,2,np.where(y1>=54,1,0)).astype(np.uint8)        # 0 picture, 1 sound, 2 header
     if not A.exact: h50=np.nonzero(y1==50)[0]                                           # the header's last entry (level 50) belongs to nothing else: the five before it are header too
     for h in np.nonzero(kind==2)[0]:
-        if not ((h50>h)&(h50<=h+5)).any(): kind[h+1:h+6]=2              # a header cut off by the end of the frame
-    for h in h50: kind[max(0,h-5):h+1]=2
+        if h+6>len(kind) and not ((h50>h)&(h50<=h+5)).any(): kind[h+1:h+6]=2      # a header cut off by the end of the frame
+    for h in h50: kind[h if h>=2 and (y1[h-1]!=49 or y1[h-2]==49) else max(0,h-5):h+1]=2      # in one piece: 49 before the 50, and before that no 49
+    if not A.exact:      # in the full rows at the top of an HDMI frame the header's six come apart, and a lone one (47 to 50) looks like a sync mark: a false line start, every 16.7 s in 480i. Real marks last 29 samples and more
+        q=np.nonzero(kind[:14000]==0)[0]; w=y1[q]; w=np.diff(np.r_[False,(w>=47)&(w<=50),False].astype(np.int8)); a_,b_=np.nonzero(w==1)[0],np.nonzero(w==-1)[0]
+        for i in np.nonzero(b_-a_<=5)[0]:
+            if a_[i]>0 and b_[i]<len(q): kind[q[a_[i]:b_[i]]]=2
     if not A.exact: ya=g[0::4][e]; cb=g[1::4][e]; cr=g[3::4][e]
     # ---- frame header: say when it changes (only headers in one piece; the last entry's level, 50, belongs to nothing else)
     for h in h50:
@@ -503,7 +507,7 @@ while True:
                     inter=NL-1 in lens                                    # 240p fields are always 263 lines; 480i alternates 263 / 262
                     fld=(1 if flen==NL else 0)^(1 if A.swap else 0) if inter else 0
                     if fm and inter and fld!=was: cuts.append(int(st[j]))
-                else: badfields+=1
+                else: badfields+=1; oddf.append('%.2f:%d'%(time.time()-t0,flen))
                 row=0
             else: row+=1
             prev49=v49[j]; rows[j+1]=row; flds[j+1]=fld
@@ -588,6 +592,7 @@ while True:
             if rowend:
                 re_=np.array(rowend); print('HDMI frame ended at N64 line: min %d median %d max %d; inside the picture (18-257) %d of %d'%(re_.min(),np.median(re_),re_.max(),((re_>=18)&(re_<258)).sum(),len(re_)),flush=True); rowend.clear()
             if fok: print('%.0f s: film mode: %d pairs of fields shown, %d skipped'%(now-t0,fshown,fskip),file=sys.stderr,flush=True); fshown=fskip=0
+            if oddf: print('%.0f s: fields of another length (time:lines): %s'%(now-t0,' '.join(oddf[:400])),file=sys.stderr,flush=True); oddf.clear()
             print('%.0f s: %d frames (%.1f fps), repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound rate %.0f (last 5 s: %d samples, level L %.0f R %.0f; since the start: silence %.2f s, dropped %.2f s; kept waiting %.0f ms, ran dry %d times; longest wait between pictures %.0f ms, longest work on one %.0f ms, waiting for data %.0f %% of the time, pieces not drawn to catch up %d, most waiting %.0f ms)'%(now-t0,n,n/(now-t0),ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,METER.rate or 0,lvn,(lvl/max(lvn,1))**.5,(lvr/max(lvn,1))**.5,RES.filled/48000,RES.dropped/(METER.rate or 48000),RES.TARGET*1000,RES.dry,gapmax*1000,workmax*1000,idle/(now-tl)*100,caught,waitmax/FB/60*1000),file=sys.stderr,flush=True); tl=now; gapmax=workmax=idle=0.0; waitmax=0; lvn=0; lvl=lvr=0.0
 print('%d frames, repeats skipped %d, %s, lines %d (not 773 long: %d), fields %d (odd length: %d), sound samples %d'%(n,ndup,'480i' if inter else '240p',nlines,badlines,nfields,badfields,na),file=sys.stderr)
 if A.png:
