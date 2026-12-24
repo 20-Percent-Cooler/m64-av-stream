@@ -276,6 +276,8 @@ if live:
     # In: the sound entries of a piece (None: it has none), their places in picture samples, and the place where the piece ends. While the sound stands
     # still the console sends none, but the picture samples go on: they say how long the pause is, and it is filled as it happens.
     sndq=queue.Queue(maxsize=100)
+    def atrest(y,still):      # the card's conversion shows 0 and 257 (or 255, 256) alike, and the repair takes what fits the curve. Before a pause it is 0: else the whole pause would stand at 257
+        return np.where((np.abs(np.abs(y)-256)<=1)&still[:,None],0,y).astype(y.dtype)
     def sounder():
         global R,L_,lvn,lvl,lvr
         F=soundlive.LiveFix(SLIB,_m) if SLIB else None; fixing=False; same=None; wait=np.zeros(0); lastat=None; tail=np.zeros((0,2)); q=None      # wait: the places of the sounds not played yet
@@ -301,12 +303,12 @@ if live:
             if len(pcm) and not A.exact:                                                 # the ones the console left out: put in, so that they neither click nor pull the sound together
                 w,wait=wait[:len(pcm)],wait[len(pcm):]
                 if METER.R and len(w)==len(pcm):
-                    miss=np.rint(np.diff(np.r_[w[0]-METER.R if lastat is None else lastat,w])/METER.R).astype(np.int64)-1; raw=pcm; pcm=np.clip(np.rint(bridge(pcm,miss,tail,2000)),-32768,32767).astype(np.int16); tail=np.r_[tail,raw][-2:]
+                    miss=np.rint(np.diff(np.r_[w[0]-METER.R if lastat is None else lastat,w])/METER.R).astype(np.int64)-1; pcm=atrest(pcm,np.r_[miss[1:],0]>=32); raw=pcm; pcm=np.clip(np.rint(bridge(pcm,miss,tail,2000)),-32768,32767).astype(np.int16); tail=np.r_[tail,raw][-2:]
                 if len(w): lastat=w[-1]
             if q is None and pend is not None and len(wait) and pend-wait[-1]>.01*PCLK: wait=wait[:0]      # nothing is held back any more
             if pend is not None and lastat is not None and METER.R and not len(wait) and len(tail):      # a pause: the last value goes on, to 2 ms before the end of the piece
                 k=min(int((pend-.002*PCLK-lastat)/METER.R),48000)
-                if k>0: hold=np.repeat(np.clip(np.rint(tail[-1:]),-32768,32767),k,0).astype(np.int16); pcm=np.concatenate((pcm,hold)); lastat+=k*METER.R; tail=hold[-2:] if k>1 else np.r_[tail,hold][-2:]
+                if k>0: hold=np.repeat(np.clip(np.rint(atrest(tail[-1:],np.array([k>=32]))),-32768,32767),k,0).astype(np.int16); pcm=np.concatenate((pcm,hold)); lastat+=k*METER.R; tail=hold[-2:] if k>1 else np.r_[tail,hold][-2:]
             if not len(pcm): continue
             if fixing and not A.exact and F.mono()!=same and np.abs(pcm).max()>300: same=smode[0]=F.mono(); print('%.1f s: sound: %s'%(time.time()-t0,'mono, repaired as such' if same else 'repaired as stereo'),file=sys.stderr,flush=True)
             if A.mono: pcm=pcm[:,[1,1]]

@@ -77,10 +77,12 @@ class SpacingRate:
         if self.n<self.win: return False
         d=np.concatenate(self.d); self.d=[]; self.n=0
         if self.R:
-            k=np.maximum(np.rint(d/self.R),1); ok=(k<=20)&(np.abs(d-k*self.R)<=2.5)
-            if ok.sum()>.8*(d<20*self.R).sum() and ok.sum()>50:
+            k=np.maximum(np.rint(d/self.R),1); ok=np.abs(d-k*self.R)<=2.5            # however many are left out: nearly silent sound can lack 59 of 60, always at the same place, which is no new rate
+            if ok.sum()>.8*len(d) and ok.sum()>50:
                 self.new=[]; s,c=self.avg; f=.98; self.avg=[s*f+d[ok].sum(),c*f+k[ok].sum()]; self.R=self.avg[0]/self.avg[1]; self.rate=PCLK/self.R; return False
-        r=np.percentile(d,15); near=d[np.abs(d-r)<=3]; r=near.mean(); k=np.maximum(np.rint(d/r),1); ok=(k<=8)&(np.abs(d-k*r)<=2.5+.004*r*k)
+        r=np.percentile(d,15)
+        if r>PCLK/3000: self.new=[]; return False                          # no game's rate: nearly silent sound, most of it left out
+        near=d[np.abs(d-r)<=3]; r=near.mean(); k=np.maximum(np.rint(d/r),1); ok=(k<=8)&(np.abs(d-k*r)<=2.5+.004*r*k)
         if ok.sum()<.7*(d<8*r).sum(): self.new=[]; return False
         self.new=self.new+[r] if self.new and abs(r/self.new[-1]-1)<.004 else [r]
         if len(self.new)<(3 if self.rate else 2): return False
