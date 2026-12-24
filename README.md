@@ -66,7 +66,7 @@ by step is in [docs/verify-240p.md](docs/verify-240p.md).
 | `tools/soundlive.c`, `tools/soundlive.py` | takes most of the static out of the live sound in `avview4.py`: the card's converting mode blurs the sound bytes. Best with a game set to mono: both sides then carry the same sample, which it notices and uses (build: see the first lines of the `.c`; without it the static stays) |
 | `tools/soundrate.py` | measures the sound rate from the stream (the game sets it) and resamples to 48 kHz for `avview4.py` |
 | `tools/avview2.py` | live viewer on exact bytes (red and green only, one sound channel): the reference for measurements |
-| `tools/mklut.py` | builds the colour table `avview4.py` needs (once, about a minute) |
+| `tools/mklut.py` | builds the colour tables `avview4.py` needs, for 7-bit and 8-bit colour (once, about a minute) |
 | `tools/hdrbytes.py`, `tools/hdrlog.py`, `tools/syncmap.py`, `tools/gainprobe.py` | smaller probes used along the way |
 | `tools/linemap.py`, `tools/lines.py`, `tools/cols.py` | from a converting-mode grab: the flag levels of every line (grouped), which lines carry the blanking flag, burst gate and picture, and which samples of a line carry picture |
 | `tools/fit/` | how the card-side facts were found: `modeprobe.py` (what each card mode delivers), `fitconv.py` (the card's colour conversion), `checklut.py` (scores the colour table), `soundbytes.py` (the sound entry's bytes) |

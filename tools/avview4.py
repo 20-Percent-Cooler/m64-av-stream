@@ -4,7 +4,9 @@ Capture card MS2131 through rawgrab (uncompressed 4:2:2). Card setup, set here a
 select 0xF030=0x00 with the card's colour conversion 0xF039=0x04. Per HDMI pixel pair that gives Y,Cb,Cr of pixel A (the
 three data bytes, converted) and Y of pixel B = (1225*tag + 467*flags + 256) >> 12:
     0 no data | 38..49 picture sample (tag 0x80; the level tells the sync flags) | 54..110 sound sample | >110 frame header
-Picture: convlut.npy turns Y,Cb,Cr back into the N64's 7-bit R,G,B.
+Picture: convlut.npy turns Y,Cb,Cr back into the N64's 7-bit R,G,B. With 7-Bit Color off in the M64's menu the stream can carry
+8-bit colour; that is seen by itself (about half of such colours give values no 7-bit colour gives) and convlut8.npy is used:
+then a colour can be one step of 255 off. Both tables: mklut.py.
 Lock: a line starts where the flag level rises from < 45 to >= 47 (horizontal sync begins; 773 samples a line); a field starts
 at the first line whose sync start has level 49 (vertical sync). Fields of 263 and 262 lines in turn = 480i (woven into 526
 rows); always 263 = 240p (each line shown twice). Nothing depends on the frame header or on a fixed frame length, so a lost
@@ -56,6 +58,10 @@ if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
 PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
 LUT=np.load(os.path.join(HERE,'convlut.npy')).reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()      # R G B 0 as one number: looked up and stored in one go                    # build once with mklut.py
+LUT7=LUT; LUT8=SEV=None; bits=7; bitn=bitx=0; bitv=0      # SEV: 1 where a 7-bit colour gives this value; bitn, bitx: lit samples looked at, those with a value only 8-bit colours give
+if not A.exact:
+    try: LUT8=np.load(os.path.join(HERE,'convlut8.npy')).reshape(-1,4); SEV=LUT8[:,3].copy(); LUT8[:,3]=0; LUT8=LUT8.view(np.uint32).ravel()
+    except FileNotFoundError: print('8-bit colour is shown rounded: run tools/mklut.py 8 once (makes convlut8.npy)',file=sys.stderr,flush=True)
 _m=np.loadtxt(os.path.join(HERE,'..','data','convint.txt'))        # the card's conversion (see mklut.py), here as real numbers for the sound bytes
 CM=np.c_[_m[:9].reshape(3,3)/4096.0,[(_m[9]-2048)/4096.0,128+(_m[10]-2048)/4096.0,128+(_m[11]-2048)/4096.0]]; CI=np.linalg.inv(CM[:,:3]).astype(np.float32); CC=CM[:,3].astype(np.float32)
 import soundrate
@@ -381,7 +387,14 @@ while True:
     # ---- picture, placed by the sync flags
     pm=kind==0; lv=y1[pm].astype(np.int16); m=len(lv)
     if m:
-        px=xpx if A.exact else LUT.take((ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]); rgb=px.view(np.uint8).reshape(-1,4)[:,:3]      # rgb: the same memory
+        if not A.exact:
+            yc=(ya[pm].astype(np.int64)<<16)|(cb[pm].astype(np.int64)<<8)|cr[pm]
+            if LUT8 is not None:                                        # 7-bit or 8-bit colour? such values: 7-bit up to 20 % (measured), 8-bit about 46 %
+                s=yc[::31]; s=s[(s>>16)>8]; bitn+=len(s); bitx+=len(s)-int(np.count_nonzero(SEV.take(s)))
+                if bitn>=2000:
+                    b=8 if bitx>.33*bitn else 7 if bitx<.25*bitn else bits; bitv=bitv+1 if b!=bits else 0; bitn=bitx=0
+                    if bitv>=3: bits=b; bitv=0; LUT=LUT8 if b==8 else LUT7; print('%scolour: %d bits'%('%.1f s: '%(time.time()-t0) if live else '',bits),file=sys.stderr,flush=True)
+        px=xpx if A.exact else LUT.take(yc); rgb=px.view(np.uint8).reshape(-1,4)[:,:3]      # rgb: the same memory
         sm=lv>=47; sm[1:]&=lv[:-1]<45; sm[0]&=prevL<45                  # line starts
         st=np.nonzero(sm)[0]; ln=np.cumsum(sm)                           # ln = 0 before this frame's first line start
         col=np.arange(m)+col0
