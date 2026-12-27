@@ -2,10 +2,11 @@
 
 One card mode shows only four of an entry's six bytes, so three modes are used in turn (docs/capture-card.md): 02 gives
 A green, A red, B green, tag; 04 gives A green, A blue, B green, A red; 06 gives B green and B blue. A header is found by its
-first entry's B green = 0x80: B green is 0 in every other entry. Nothing is written to disk. Leaves the card in tag mode.
+last entry (hdrfind.py), so any port may be empty; those that come in pieces at the top of an HDMI frame are left out. Nothing is written to disk. Leaves the card in tag mode.
 Run from tools/ (uses ./rawgrab) with no viewer open. usage: hdrdump.py [FRAMES per mode, default 240]"""
 import sys,os,subprocess,time,numpy as np
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import cardctl
+from hdrfind import exact
 N=int(sys.argv[1]) if len(sys.argv)>1 else 240; FB=1920*1080*2; SKIP=6
 def card(f030):
     c=cardctl.Card()
@@ -18,14 +19,13 @@ seen={}
 try:
     for m,names in MODES.items():
         card(m); time.sleep(0.3)
-        p=subprocess.Popen(['./rawgrab','-',str(N+SKIP)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=1<<24); vals={}; cut=0
+        p=subprocess.Popen(['./rawgrab','-',str(N+SKIP)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=1<<24); vals={}
         for fr in range(N+SKIP):
             b=p.stdout.read(FB)
             if len(b)<FB: break
             if fr<SKIP: continue
             g=np.frombuffer(b,np.uint8).reshape(-1,4)
-            for i in np.nonzero(g[:,2]==0x80)[0]:
-                if i+6>len(g): cut+=1; continue
+            for i in exact(g,m):
                 k=g[i:i+6].tobytes(); v=vals.setdefault(k,[0,fr-SKIP,0]); v[0]+=1; v[2]=fr-SKIP
         p.wait(); print('mode %02X: %d headers, %d different'%(m,sum(v[0] for v in vals.values()),len(vals)))
         for k,(c,a,z) in sorted(vals.items(),key=lambda x:-x[1][0])[:12]:

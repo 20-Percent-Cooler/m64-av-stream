@@ -324,7 +324,7 @@ if live:
                 except Exception: pass     # nobody reading (yet): drop
     threading.Thread(target=sounder,daemon=True).start()
     # --recdir: the pieces go to the file from their own thread, so a slow disk does not hold up the picture
-    recq=queue.Queue(); rec=[None,0.0]                                      # rec: file name while recording, since when
+    recq=queue.SimpleQueue(); rec=[None,0.0]                                      # rec: file name while recording, since when. SimpleQueue: the signal can come in the middle of a put(), and a Queue would then wait for itself
     def rectoggle(*a):
         if rec[0]: rec[0]=None; recq.put(None)
         elif A.recdir and A.raw: rec[1]=time.time(); rec[0]=os.path.join(A.recdir,time.strftime('m64-%Y%m%d-%H%M%S.uvpk')); recq.put(rec[0])
@@ -580,7 +580,7 @@ while True:
     n+=1
     if live:
         if pipef and not inter:
-            rowend.append(int(rows[-1]))      # the N64 line the stream had reached when this HDMI frame ended
+            rowend.append(row)      # the N64 line the stream had reached when this HDMI frame ended
             try: pipef.write(np.ascontiguousarray(fields[0][18:258,112:752]).tobytes())
             except BrokenPipeError: break
         if not lost[0]:

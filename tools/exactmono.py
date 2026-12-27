@@ -81,6 +81,7 @@ def picture(g,snd,s):
     """the picture entries of a frame in this mode, without the sounds (slots snd) and the header: their slots, the level sounddec / avview4 know the
     sync flags by, and colours (R G B 0; red does not come in this mode: green stands in). s: the slots that are not empty.
     A black sample looks like an empty slot: filled in inside a run."""
+    if not len(s): return s,np.zeros(0,np.uint8),np.zeros(0,np.uint32)      # a frame with nothing in it
     w=g.view('<u4').ravel(); v=w[s]; ok=((v&0xFF0000)==0)&((v&0xFFFFFF)!=0x160C); d=np.diff(s); k=np.flatnonzero((d>1)&(d<128)&(s[:-1]>=ExactMono.TOP)&ok[:-1]&ok[1:])      # not inside the header
     ok[np.searchsorted(s,snd[snd<=s[-1]])]=False if len(s) else ok[:0]
     s0=s[ok]; v=v[ok]

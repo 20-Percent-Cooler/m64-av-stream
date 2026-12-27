@@ -1,0 +1,62 @@
+"""Where the frame header's six entries are, however many controllers are plugged in: header() for the converting mode, exact() for the exact ones.
+
+header() goes by pixel B's level alone.
+
+The last one (A8) has level 50, which nothing else has. The five before it (A0 to A4) read more than 110 with a controller, else 47 48 48 48 49,
+and so look like sync marks. Mostly the six are one block, but in the full rows at the top of an HDMI frame they come apart. They can only
+sit where a run ends, and a run is 128 units: a picture sample is 1, a sound sample 2, a header entry 0 (docs/stream-format.md, "The rule behind
+the runs"). So they are looked for from A8 back in steps of 128.      SPDX-License-Identifier: GPL-3.0-or-later"""
+import numpy as np
+NEED=(49,48,48,48,47)                                                      # A4, A3, A2, A1, A0 with nothing plugged in
+TOP=16*960                                                                 # slots: above, what piled up in the blank rows of HDMI is sent in one go
+BACK=96*128+6                                                              # as much as piles up in the blank rows and goes out at the top: one header was seen spread over 3,461 entries
+def fits(y,t): return y==NEED[t] or (t>0 and y>110)                        # A4 has no controller
+def _apart(v,h):
+    """the places of A4 .. A0 for the A8 at h, or None if they are not all there. v: the levels, a list"""
+    best=[None,99]; lit=[k for k in range(len(v)) if v[k]>110 and 50 not in v[k:h]]      # with a controller: sure to be part of this header
+    def go(p,t,run,cost,got):
+        if cost>=best[1]: return
+        if t==5:
+            cost+=6*sum(k not in got for k in lit)
+            if cost<best[1]: best[:]=[got,cost]
+            return
+        if run>96: return
+        q=p; more=[]; c=cost                                                   # how many of the wanted ones end this run: any number that fits
+        opts=[(p,t,cost,got)]
+        while t+len(more)<5 and q>=0 and fits(v[q],t+len(more)): more.append(q); q-=1; opts.append((q,t+len(more),None,got+more[:]))
+        for q,u,_,g in reversed(opts):
+            c=cost
+            if u>t:                                                            # one that looks like the samples around it is taken only if nothing else fits
+                near={v[q] if q>=0 else 0,v[p+1] if run else 0}; c+=.1+sum(v[k] in near for k in g[t:])      # .1: and of two such places, the one that keeps them together
+            if u==5: go(q,5,run,c,g); continue
+            n=0; k=q
+            while n<128 and k>=0: n+=2 if 54<=v[k]<=110 else 1; k-=1
+            if n==128: go(k,u,run+1,c,g)
+    go(h-1,0,0,0,[]); return best[0]
+def header(y):
+    """y: pixel B's level of the entries in use (30 and more), in order -> True where an entry belongs to a header"""
+    y=np.asarray(y); m=np.zeros(len(y),bool); m[y>110]=True
+    for h in np.nonzero(y==50)[0].tolist():
+        m[h]=True
+        if h>=5 and y[h-1]==49 and all(fits(int(y[h-1-t]),t) for t in range(1,5)): m[h-5:h]=True; continue
+        a=max(h-BACK-64,0); g=_apart(y[a:h].tolist(),h-a)
+        if g: m[np.array(g)+a]=True
+    # what is left of a header that was cut (a lost frame, the ends of a grab): real sync marks last 29 samples and more
+    q=np.nonzero(~m&(y<54))[0]; w=y[q]; w=np.diff(np.r_[False,w>=47,False].astype(np.int8)); a_,b_=np.nonzero(w==1)[0],np.nonzero(w==-1)[0]
+    for i in np.nonzero(b_-a_<=5)[0]:
+        if a_[i]>0 and b_[i]<len(q): m[q[a_[i]:b_[i]]]=True
+    return m
+def exact(g,f030):
+    """g: every slot of one HDMI frame (n x 4 bytes) in the card's exact mode f030 (2, 4 or 6) -> the slots where a header in one piece begins (A0).
+    Found by the last entry: A green 0C, A blue 16 (PAL 6A), A red 04. Not in the top rows, where the six come apart and black samples between them
+    would pass for empty ports; and only at the end of a run, with empty slots after it, so that a picture sample of that colour is not taken for it."""
+    e=g[5:]; blue=(e[:,1]==0x16)|(e[:,1]==0x6A)
+    k=(e[:,0]==0x0C)&(e[:,2]==0)&(((e[:,1]==4)&(e[:,3]==0xA8)) if f030==2 else blue&(e[:,3]==(4 if f030==4 else 0)))
+    o=[]
+    for i in np.nonzero(k)[0].tolist():
+        h=g[i:i+5]
+        if i<TOP or i+136>len(g) or g[i+6:i+136].any() or h[:,0].any() or (h[:4,2]&0x7F).any() or h[4,2]: continue
+        if f030==2 and h[:,3].tolist()!=[0xA0,0xA1,0xA2,0xA3,0xA4]: continue
+        if f030!=2 and (h[:4,1].any() or h[4,1]>1 or h[4,3]): continue
+        o.append(i)
+    return o

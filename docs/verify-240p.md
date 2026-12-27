@@ -96,7 +96,8 @@ Notes for reading it:
 - If the header entries read `[00 00 BA A0] ... [11 04 00 A8]` instead of `80` and `0C`, the card is not in
   pass-through (its settings were dropped when the signal came back): run `tools/rawmode.py on` and grab again.
 - Versions of the script before 2026-12-23 showed one line of 772 a frame when a second controller was plugged in: the
-  script took a picture sample for part of the header. The stream has 773.
+  script took a picture sample for part of the header. The next version could still do so now and then, when the header came in
+  pieces (`tools/hdrfind.py` has the rule used now). The stream has 773.
 - The two odd line lengths (324, 728) are the cut line at the start of the grab and one lost frame.
 - In the converting mode the flags show as levels: 38 = no flags or blanking only, 39 = vertical + horizontal
   blanking, 42 = burst gate, 47-49 = horizontal sync (49 on vertical sync lines), 46 = composite sync held through

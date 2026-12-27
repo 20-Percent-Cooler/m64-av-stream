@@ -68,8 +68,8 @@ bursts on several HDMI rows.
 - **Top of the frame.** The first dozen rows hold longer runs (255, 510, 765, 1,020 and up to about 1,900 slots):
   what the N64 produced during the HDMI vertical blanking, sent in one go. About 11,700 of a frame's 202,690
   picture entries are in the first 20 rows.
-- **The header** is six entries in consecutive slots at the start of a run, except in the top rows of the HDMI frame, where
-  they come one by one with picture entries between them (see "Frame header").
+- **The header** is six entries in consecutive slots at the end of a run, after its 128 units (300 of 300 headers in three recordings), except in
+  the top rows of the HDMI frame, where they come in pieces with picture entries between them (see "Frame header").
 - **Order is time order.** Reading the tagged entries in raster order, frame after frame, gives the N64's samples
   in the order it produced them; nothing is repeated or reordered. (The header is no exact mark in that order: see
   "Frame header".)
@@ -382,13 +382,16 @@ Six entries, tags A0 A1 A2 A3 A4 A8 (all six bytes read with `tools/hdrdump.py`,
 - A blue and B blue were not read in 480i.
 
 The six are not always next to each other: in the top rows of an HDMI frame, where the console catches up after
-vertical blanking, they come one by one with picture entries between them. None went missing in 1,790 headers.
+vertical blanking, they come one by one or a few at a time with picture entries between them. None went missing in 1,790 headers.
+Each piece still sits where a run ends, so the distance between two pieces is a whole number of runs of 128 units (picture 1, sound 2,
+header 0). In 64 headers recorded around the start of a field in 480i, one was spread over 3,461 picture entries, 27 runs. `tools/hdrfind.py`
+finds the entries that way, from the last one back, with or without controllers plugged in: every line in those recordings then has 773 samples.
 
 A decoder that expects them in one piece can take a lone one for a sync mark. In 480i that happens at regular times: the N64 sends 59.94
 fields a second and HDMI 60 frames, so every 16.7 s the start of a field passes through those top rows. Our viewer broke a few fields each time until
 2026-12-23; with that fixed, three long stretches of 480i play (795 s) and about 270 s of a 240p game had none.
 
-The header is not an exact frame mark: it is sent at the start of the first burst after the N64 frame begins,
+The header is not an exact frame mark: it is sent at the end of the run in which the N64 frame begins,
 0 to 127 samples late, in a pattern that repeats every 5 frames in 240p (gaps between headers of 203,324 four
 times, then 203,198). The sync flags are the exact reference.
 

@@ -73,6 +73,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <math.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/stat.h>
 
@@ -113,12 +114,12 @@ static int cardWrite(int a, int v) {
     unsigned char p[8] = {0xB6, (unsigned char)(a >> 8), (unsigned char)a, (unsigned char)v};
     return libusb_control_transfer(H, 0x21, 0x09, 0x0300, HID_IF, p, 8, 500);
 }
-static int cardRead(int a) {
-    unsigned char p[8] = {0xB5, (unsigned char)(a >> 8), (unsigned char)a};
-    if (libusb_control_transfer(H, 0x21, 0x09, 0x0300, HID_IF, p, 8, 500) != 8) return -1;
-    unsigned char q[8];
-    if (libusb_control_transfer(H, 0xA1, 0x01, 0x0300, HID_IF, q, 8, 500) != 8 || memcmp(q, p, 3)) return -1;
-    return q[3];
+static int cardRead(int a) {      /* -1: no answer, or one to another program's question; -2: the card is not there */
+    unsigned char p[8] = {0xB5, (unsigned char)(a >> 8), (unsigned char)a}, q[8];
+    int r = libusb_control_transfer(H, 0x21, 0x09, 0x0300, HID_IF, p, 8, 500);
+    if (r == 8) r = libusb_control_transfer(H, 0xA1, 0x01, 0x0300, HID_IF, q, 8, 500);
+    if (r != 8) return r == LIBUSB_ERROR_NO_DEVICE ? -2 : -1;
+    return memcmp(q, p, 3) ? -1 : q[3];
 }
 /* 4 bytes of chip memory from a (a read answers the 3-byte head, then 4 bytes) */
 static int cardPeek4(int a, unsigned char *out) {
@@ -266,6 +267,19 @@ static int waitReader(void) {      /* --serve: wait for a reader without blockin
     fprintf(stderr, "uvcraw: a reader is connected\n");
     return 0;
 }
+static volatile unsigned long long gSent;     /* bytes the reader or the disk has taken: at the end this tells slow from stuck */
+static int gWriteErr;
+static int sendOut(const void *p, size_t n) {      /* in small pieces, so that gSent moves on with a slow reader too */
+    for (size_t o = 0, k; o < n; o += k) {
+        k = n - o < 65536 ? n - o : 65536;
+        if (fwrite((const char *)p + o, 1, k, gOut) != k || fflush(gOut)) {
+            if (errno != EPIPE) { perror("uvcraw: writing"); gWriteErr = 1; }
+            return -1;
+        }
+        gSent += k;
+    }
+    return 0;
+}
 static int readerGone(void) {      /* nobody reads any more: the end, or (--serve) back to conv and wait for the next one */
     if (!gOutPath) { gStop = 1; return -1; }
     fclose(gOut); gOut = NULL; gCmd = 2;
@@ -301,21 +315,21 @@ static void *packWriter(void *a) {
         unsigned long long wait = gWr - gRd;
         unsigned h[6] = {0x4B505655u, (unsigned)whole, (unsigned)(piece / 4), (unsigned)(n / 4), odd, (unsigned)wait};
         in = 0;
-        if (fwrite(h, 1, sizeof h, gOut) != sizeof h || fwrite(o, 1, n, gOut) != n || fflush(gOut)) if (readerGone()) return NULL;
+        if (sendOut(h, sizeof h) || sendOut(o, n)) if (readerGone()) return NULL;
     }
 }
 /* at the end: the thread that empties the ring may sit in fwrite because its reader has stopped reading (and not closed the pipe).
- * It gets as long as it needs while the ring moves on, and 2 s when it doesn't; 0: it is stuck, and exit() would wait for it too */
+ * It gets as long as it needs while anything is still taken, and 2 s when nothing is; 0: it is stuck, and exit() would wait for it too */
 static volatile int gRingDone;
 static void *(*gRingFn)(void *);
 static void *ringThread(void *a) { gRingFn(a); gRingDone = 1; return NULL; }
 static int endRing(pthread_t t) {
-    unsigned long long at = gRd; double t0 = now();
+    unsigned long long at = gRd + gSent; double t0 = now();
     while (!gRingDone) {
         pthread_mutex_lock(&gMu); pthread_cond_broadcast(&gCv); pthread_mutex_unlock(&gMu);
         usleep(10000);
-        if (gRd != at) { at = gRd; t0 = now(); }
-        else if (now() - t0 > 2) { fprintf(stderr, "uvcraw: the reader takes nothing any more: ending without it\n"); return 0; }
+        if (gRd + gSent != at) { at = gRd + gSent; t0 = now(); }
+        else if (now() - t0 > 2) { fprintf(stderr, "uvcraw: the reader takes nothing any more: ending without it, the last data is lost\n"); return 0; }
     }
     pthread_join(t, NULL); return 1;
 }
@@ -330,7 +344,8 @@ static void *writer(void *a) {
         if (w == gRd && gStop) return NULL;
         if (w - gRd > gLag) { gSkip += w - gRd; gRd = w; continue; }
         size_t o = (size_t)(gRd % RING), k = (size_t)(w - gRd); if (k > RING - o) k = RING - o;
-        if (fwrite(gRing + o, 1, k, gOut) != k || fflush(gOut)) {
+        if (k > 65536) k = 65536;
+        if (sendOut(gRing + o, k)) {
             if (readerGone()) return NULL;
             continue;
         }
@@ -340,15 +355,20 @@ static void *writer(void *a) {
 
 /* ---------------------------------------------------------------- the M64 stream decoder (card in conv mode)
  * A port of avview4.py's sync-locked decoder (m64-av-stream docs/stream-format.md). Each 4-byte entry is
- * Y0 Cb Y1 Cr of one HDMI pixel pair; Y1 < 30: not stream data; Y1 > 110: a frame header (it and the next 5
- * entries); Y1 >= 54: a sound entry; else a picture entry whose Y1 is the sync-flag level (38-49) and whose
+ * Y0 Cb Y1 Cr of one HDMI pixel pair; Y1 < 30: not stream data; Y1 > 110: a frame header's entry for a port with a
+ * controller; Y1 >= 54: a sound entry; 50: the header's last entry; else a picture entry whose Y1 is the sync-flag level (38-49) and whose
  * Y0 Cb Cr give the colour (the card's conversion, inverted by a lookup table). A line starts where the level
- * goes from below 45 to 47 or more; a field starts at the first line whose start reads level 49. */
+ * goes from below 45 to 47 or more; a field starts at the first line whose start reads level 49.
+ * The header's other entries read 47 to 49 (empty ports: 47 48 48 48, then 49), like a sync mark, and at the top of an HDMI
+ * frame they come one by one between picture entries. Real marks last 29 samples and more: so the first five of a mark wait
+ * until a sixth has come, and are header if none does. Entries that came inside a real mark are taken back when the 50 comes. */
 #define LW 773
 #define NL 263
 static unsigned char *gLut;                      /* (Y0 << 16 | Cb << 8 | Cr) -> R G B, from convlut.npy */
 static unsigned char gField[2][NL + 1][LW][3];   /* row NL = spare row for lines past the end */
-static int dPrevL = 38, dCol, dRow, dFld, dPrev49, dInter, dLens[8], dNl, dHdrLeft;
+static int dPrevL = 38, dCol, dRow, dFld, dPrev49, dInter, dLens[8], dNl;
+static unsigned char dWait[5][4]; static unsigned long long dWaitAt[5]; static int dNw;      /* the first entries of what may be a sync mark */
+static int dLast[5];                                   /* the levels of the last five entries, newest first */
 static long long dGapFix;   /* fields cut short after data lost in the card (the rest keeps the last picture) */
 static int dHold;           /* this field lost data: its remaining rows are not drawn */
 static long long dLines, dBadLines, dFields, dBadFields, dSnd, dPieces, dLastStart = -1, dPicN;
@@ -520,47 +540,61 @@ static void flogField(unsigned long long pos) {
     for (unsigned i = 0; i < NFS && i < n; i++) { unsigned k = (n - 1 - i) % NFS; if (gFs[k].pos <= pos) { fr = gFs[k].frame; st = gFs[k].pos; break; } }
     pthread_mutex_lock(&gFlMu); fprintf(gFlog, "V %lld %lld %llu\n", dFields, fr, pos - st); pthread_mutex_unlock(&gFlMu);
 }
+static void picEntry(const unsigned char *p, unsigned long long pos) {
+    int ya = p[0], cb = p[1], lv = p[2], cr = p[3];
+    if (lv >= 47 && dPrevL < 45) {               /* a line starts */
+        int v49 = lv == 49;
+        long long llen = dLastStart >= 0 ? dPicN - dLastStart : LW;
+        if (dLastStart >= 0) { dLines++; if (llen != LW) dBadLines++; }
+        dLastStart = dPicN;
+        int gap = abs((int)(llen < 9999 ? llen : 9999) - LW) > 6;      /* up to 6 off: a header's entry inside a sync mark, nothing lost */
+        /* a line of the wrong length in 240p: data went missing in the card (a whole frame, about 202,690
+         * samples, or part of one). How many line starts went with it is not known here, so the rows counted
+         * on would sit at the wrong height (a frame lost: one line low) until the next field start. Instead
+         * the rest of this field is not drawn: those rows keep the last picture's */
+        if (gap && !dInter) { if (!dHold) dGapFix++; dHold = 1; }
+        if (llen != LW && getenv("UVCRAW_DEBUG")) fprintf(stderr, "bad line: length %lld, row %d, field %lld\n", llen, dRow, dFields);
+        if (v49 && !dPrev49) {                   /* first vertical-sync line: a new field */
+            int flen = dRow + 1; dFields++;
+            if (gFlog) flogField(pos);
+            if (flen == 262 || flen == 263) {
+                dLens[dNl++ % 8] = flen;
+                /* 480i = fields of 262 and 263 in turn: at least 3 of the last 8 (a lost frame makes a single
+                 * 262 in 240p, which switched the output to the other field buffer for 8 fields: a freeze) */
+                { int n262 = 0; for (int k = 0; k < 8 && k < dNl; k++) n262 += dLens[k] == 262; dInter = n262 >= 3; }
+                dFld = dInter ? (flen == 263) : 0;
+            } else { dBadFields++; if (getenv("UVCRAW_DEBUG")) fprintf(stderr, "odd field: %d lines (field %lld)\n", flen, dFields); }
+            dRow = 0; dHold = 0;
+        } else dRow++;
+        dPrev49 = v49; dCol = 0;
+    } else dCol++;
+    dPicN++;
+    int row = dRow < NL ? dRow : NL, col = dCol < LW ? dCol : LW - 1;
+    if (!dHold) memcpy(gField[dFld][row][col], gLut + 3 * ((size_t)ya << 16 | cb << 8 | cr), 3);
+    dPrevL = lv;
+}
 static void decodeEntries(const unsigned char *p, size_t n) {
     for (size_t i = 0; i + 4 <= n; i += 4) {
-        int y1 = p[i + 2];
+        const unsigned char *q = p + i; int y1 = q[2];
         if (y1 < 30) continue;
-        int ya = p[i], cb = p[i + 1], cr = p[i + 3];
-        if (dHdrLeft > 0) { dHdrLeft--; continue; }
-        if (y1 > 110) { dHdrLeft = 5; continue; }
-        if (y1 >= 54) {
-            if (gApipe) { short L, R; sound(ya, cb, cr, y1, &L, &R); audPut(gMono ? R : L, R); }
+        if (y1 >= 54 && y1 <= 110) {
+            if (gApipe) { short L, R; sound(q[0], q[1], q[3], y1, &L, &R); audPut(gMono ? R : L, R); }
             dSnd++; continue;
         }
-        int lv = y1;
-        if (lv >= 47 && dPrevL < 45) {               /* a line starts */
-            int v49 = lv == 49;
-            long long llen = dLastStart >= 0 ? dPicN - dLastStart : LW;
-            if (dLastStart >= 0) { dLines++; if (llen != LW) dBadLines++; }
-            dLastStart = dPicN;
-            /* a line of the wrong length in 240p: data went missing in the card (a whole frame, about 202,690
-             * samples, or part of one). How many line starts went with it is not known here, so the rows counted
-             * on would sit at the wrong height (a frame lost: one line low) until the next field start. Instead
-             * the rest of this field is not drawn: those rows keep the last picture's */
-            if (llen != LW && !dInter && dLastStart >= 0) { if (!dHold) dGapFix++; dHold = 1; }
-            if (llen != LW && getenv("UVCRAW_DEBUG")) fprintf(stderr, "bad line: length %lld, row %d, field %lld\n", llen, dRow, dFields);
-            if (v49 && !dPrev49) {                   /* first vertical-sync line: a new field */
-                int flen = dRow + 1; dFields++;
-                if (gFlog) flogField(dBase + i);
-                if (flen == 262 || flen == 263) {
-                    dLens[dNl++ % 8] = flen;
-                    /* 480i = fields of 262 and 263 in turn: at least 3 of the last 8 (a lost frame makes a single
-                     * 262 in 240p, which switched the output to the other field buffer for 8 fields: a freeze) */
-                    { int n262 = 0; for (int k = 0; k < 8 && k < dNl; k++) n262 += dLens[k] == 262; dInter = n262 >= 3; }
-                    dFld = dInter ? (flen == 263) : 0;
-                } else { dBadFields++; if (getenv("UVCRAW_DEBUG")) fprintf(stderr, "odd field: %d lines (field %lld)\n", flen, dFields); }
-                dRow = 0; dHold = 0;
-            } else dRow++;
-            dPrev49 = v49; dCol = 0;
-        } else dCol++;
-        dPicN++;
-        int row = dRow < NL ? dRow : NL, col = dCol < LW ? dCol : LW - 1;
-        if (!dHold) memcpy(gField[dFld][row][col], gLut + 3 * ((size_t)ya << 16 | cb << 8 | cr), 3);
-        dPrevL = lv;
+        if (y1 == 50) {                              /* A8, the header's last: what waits belongs to it */
+            static const int need[5] = {49, 48, 48, 48, 47}; int k = 0, back = 0;
+            while (k < 5 && (dLast[k] == need[k] || (k && dLast[k] > 110))) { if (dLast[k] <= 110) back++; k++; }
+            if (k < 5) dNw = 0;                      /* in pieces */
+            else if (dNw >= back) dNw -= back;       /* whole: what waited before it can be the beginning of a real mark */
+            else { dNw = 0; if (dPrevL >= 47 && dCol >= back) { dCol -= back; dPicN -= back; } }      /* whole, in a real mark: it went through as picture */
+        } else if (y1 <= 49) {
+            if (y1 >= 47 && dPrevL < 47) {
+                if (dNw < 5) { dWaitAt[dNw] = dBase + i; memcpy(dWait[dNw++], q, 4); }
+                else { for (int k = 0; k < 5; k++) picEntry(dWait[k], dWaitAt[k]); dNw = 0; picEntry(q, dBase + i); }
+            } else { dNw = 0; picEntry(q, dBase + i); }
+        }
+        for (int k = 4; k; k--) dLast[k] = dLast[k - 1];
+        dLast[0] = y1;
     }
 }
 
@@ -669,9 +703,10 @@ static void LIBUSB_CALL onXfer(struct libusb_transfer *t) {
 
 /* ---------------------------------------------------------------- the card: open, stream, close (again after a re-connect) */
 static unsigned char gPc[48]; static int gPl; static unsigned gMaxPay;
+static int gTaken;      /* an interface was claimed: macOS's camera service has to get the card back */
 static struct libusb_transfer *gX[MAXXFER]; static unsigned gXCap[MAXXFER];      /* the size of each one's buffer */
 static int openCard(int info, int fmt, int frm, const char *name, const char *card) {
-    gVcIf = gVsIf = gEp = -1;
+    gVcIf = gVsIf = gEp = -1; gTaken = 0;
     H = libusb_open_device_with_vid_pid(NULL, VID, PID);
     if (!H) { fprintf(stderr, "uvcraw: card %04X:%04X not found or not openable\n", VID, PID); return -1; }
     struct libusb_config_descriptor *cfg;
@@ -703,12 +738,14 @@ static int openCard(int info, int fmt, int frm, const char *name, const char *ca
     libusb_set_auto_detach_kernel_driver(H, 1);
     int r;
     if (gVcIf >= 0 && (r = libusb_claim_interface(H, gVcIf))) fprintf(stderr, "uvcraw: claim control interface %d: %s (going on)\n", gVcIf, libusb_error_name(r));
+    else if (gVcIf >= 0) gTaken = 1;
     if ((r = libusb_claim_interface(H, gVsIf))) {
         fprintf(stderr, "uvcraw: claim streaming interface %d: %s\n", gVsIf, libusb_error_name(r));
         if (r == LIBUSB_ERROR_ACCESS && geteuid() != 0)
             fprintf(stderr, "uvcraw: macOS's camera service (UVCAssistant) holds the card; libusb can take the device over from it only as root: run with sudo\n");
         return -1;
     }
+    gTaken = 1;
     if (name && setName(name)) fprintf(stderr, "uvcraw: the name may not be set\n");
 
     unsigned ival = 0;
@@ -753,15 +790,17 @@ static void stopXfers(void) {
     for (int k = 0; k < 50 && gInFlight > 0; k++) { struct timeval tv = {0, 20000}; libusb_handle_events_timeout_completed(NULL, &tv, NULL); }
 }
 static void closeCard(int keep) {
-    libusb_release_interface(H, gVsIf);
-    if (gVcIf >= 0) libusb_release_interface(H, gVcIf);
-    if (!keep) {     /* hand the card back to macOS's camera service */
+    if (gTaken) {
+        libusb_release_interface(H, gVsIf);
+        if (gVcIf >= 0) libusb_release_interface(H, gVcIf);
+    }
+    if (gTaken && !keep) {     /* hand the card back to macOS's camera service */
         int a1 = libusb_attach_kernel_driver(H, gVsIf);
         int a0 = gVcIf >= 0 ? libusb_attach_kernel_driver(H, gVcIf) : 0;
         if (a1 && a1 != LIBUSB_ERROR_NOT_FOUND && a1 != LIBUSB_ERROR_NOT_SUPPORTED)
             fprintf(stderr, "uvcraw: hand back: %s / %s\n", libusb_error_name(a1), libusb_error_name(a0));
     }
-    libusb_close(H); H = NULL;
+    libusb_close(H); H = NULL; gTaken = 0;
 }
 
 
@@ -831,8 +870,8 @@ int main(int argc, char **argv) {
             double ahead = t0 + n / (60.0 * FB) - now(); if (ahead > 0.001) usleep((useconds_t)(ahead * 1e6));
             if (n / (300LL * FB) > np) { np = n / (300LL * FB); fprintf(stderr, "uvcraw: %.0f s: replay, backlog skipped %lld MB, waiting %llu KB\n", now() - t0, gSkip >> 20, (gWr - gRd) >> 10); }
         }
-        if (!endRing(wt)) leave(0);
-        return 0;
+        if (!endRing(wt)) leave(1);
+        return gWriteErr;
     }
     if (from) {      /* test the decoder offline: a saved grab (whole frames, no headers) through the live path */
         if (!gDecode) { fprintf(stderr, "uvcraw: --from needs --decode\n"); return 2; }
@@ -857,10 +896,12 @@ int main(int argc, char **argv) {
     if (!gDecode && gServe && out) gOutPath = out;     /* opened by the writer when somebody reads it */
     else if (!gDecode) { gOut = out ? fopen(out, "wb") : stdout; if (!gOut) { perror(out); return 1; } }
     if (libusb_init(NULL)) { fprintf(stderr, "uvcraw: libusb_init failed\n"); return 1; }
-    if (info) return openCard(1, fmt, frm, NULL, NULL) == 2 ? 0 : 1;
-    if (openCard(0, fmt, frm, name, card)) return 1;
-    signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGPIPE, SIG_IGN);
-    gRing = malloc(RING);
+    FILE *cf = NULL;      /* --ctl, opened for reading and writing: a FIFO then has no end when a sender closes it */
+    if (ctl && !info) { cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; } }
+    gRing = malloc(RING); if (!gRing) { fprintf(stderr, "uvcraw: out of memory\n"); return 1; }
+    signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGPIPE, SIG_IGN);      /* before the card is taken: from here on every way out hands it back */
+    int rc = openCard(info, fmt, frm, info ? NULL : name, info ? NULL : card);
+    if (rc) { if (H) closeCard(keep); libusb_exit(NULL); return rc == 2 ? 0 : 1; }
     pthread_t wt, pt, at; int hasPt = 0, hasAt = 0;
     gRingFn = gDecode ? decoder : gPack ? packWriter : writer;
     pthread_create(&wt, NULL, ringThread, NULL);
@@ -868,13 +909,10 @@ int main(int argc, char **argv) {
         pthread_create(&pt, NULL, picWriter, NULL); hasPt = 1;
         if (gApipe) { pthread_create(&at, NULL, audWriter, NULL); hasAt = 1; }
     }
-    if (startXfers()) return 1;
-    if (ctl) {     /* opened for reading and writing: a FIFO then has no end when a sender closes it */
-        FILE *cf = strcmp(ctl, "-") ? fopen(ctl, "r+") : stdin; if (!cf) { perror(ctl); return 1; }
-        pthread_t ct; pthread_create(&ct, NULL, control, cf); pthread_detach(ct);
-    }
+    if (startXfers()) { rc = 1; gStop = 1; }     /* nothing to read: straight to the end */
+    if (cf && !gStop) { pthread_t ct; pthread_create(&ct, NULL, control, cf); pthread_detach(ct); }
     long long d0 = 0;
-    double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0, nReopen = 0;
+    double t0 = now(), tl = t0, tw = t0, tData = t0; long long b0 = 0, f0 = 0, p0 = 0, bw = 0, nRestart = 0, nReset = 0, nReopen = 0; int noAnswer = 0;
     while (!gStop) {
         struct timeval tv = {0, 100000};
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
@@ -889,7 +927,10 @@ int main(int argc, char **argv) {
         if (t - tw >= 1) {
             if (gBytes != bw) tData = t;
             int sharp = card && strcmp(card, "off") ? cardRead(0xF6B0) : 0;
-            if (sharp < 0) gLost = 1;
+            /* one question can fail (a timeout, another program asking at the same moment): the card is gone after three in a row.
+             * A card that is unplugged is seen at once, here or by its transfers */
+            noAnswer = sharp < 0 ? noAnswer + 1 : 0;
+            if (sharp == -2 || noAnswer >= 3) gLost = 1;
             if (gLost) {
                 if (!gServe) { fprintf(stderr, "uvcraw: the card is gone (it re-connected): stopping (--serve re-opens it)\n"); gStop = 1; break; }
                 fprintf(stderr, "uvcraw: the card is gone (it re-connected): opening it again\n");
@@ -899,7 +940,7 @@ int main(int argc, char **argv) {
                     if (!openCard(0, fmt, frm, name, card) && !startXfers()) break;
                     if (H) { stopXfers(); closeCard(1); }
                 }
-                tData = tw = now(); bw = gBytes; continue;
+                tData = tw = now(); bw = gBytes; noAnswer = 0; continue;
             }
             if (sharp > 0) {
                 nReset++; fprintf(stderr, "uvcraw: the card's settings were reset (sharpening on): setting them again\n");
@@ -934,6 +975,6 @@ int main(int argc, char **argv) {
     if (nReset || nRestart || nReopen) fprintf(stderr, "uvcraw: recovered: card settings put back %lld times, stream restarted %lld times, card re-opened %lld times\n", nReset, nRestart, nReopen);
     fprintf(stderr, "uvcraw: repeats dropped %lld, dropped %lld MB, backlog skipped %lld MB; %lld bytes, %lld frames, %lld transfers (bytes min %lld avg %lld max %lld)\n",
             gDups, gDrop >> 20, gSkip >> 20, gBytes, gFrames, gXfers, gXmin, gXfers ? gBytes / gXfers : 0, gXmax);
-    if (!ended) leave(0);
-    return 0;
+    if (!ended) leave(1);
+    return rc || gWriteErr;
 }

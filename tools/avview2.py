@@ -47,10 +47,10 @@ while True:
     else: R=L=np.zeros(1,np.int16)
     # picture: samples in order; a header resets the position to the top of the N64 frame
     pm=tag==128; pe=e[pm]; hd=np.nonzero(tag==160)[0]
-    # The header comes at the start of the first burst after the N64 frame start, 0..127 samples late, and the lateness
+    # The header comes at the end of the run in which the N64 frame starts, 0..127 samples late, and the lateness
     # cycles. True frame starts are evenly spaced (P samples): take the earliest header of the last 300 as the anchor.
-    # Frame start: N64 frames are exactly P picture samples apart. The header comes at the start of the first burst after the
-    # frame start (0..127 samples late, in a 5-frame cycle), so the earliest of 5 headers in a row marks it. A header
+    # Frame start: N64 frames are exactly P picture samples apart. The header comes at the end of the run with the
+    # frame start in it (0..127 samples late, in a 5-frame cycle), so the earliest of 5 headers in a row marks it. A header
     # 609*k samples off = the capture dropped k HDMI frames: collect 5 again (picture frozen meanwhile). Other late
     # headers (queued behind the top-of-frame bursts) are ignored.
     for h in hd:

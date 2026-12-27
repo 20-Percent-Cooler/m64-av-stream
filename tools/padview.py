@@ -48,7 +48,7 @@ ROW=72; PADH=2*ROW; _PW,_PH=536,112; OFF=(62,62,66); INK=(150,150,155)
 def _font(z): return ImageFont.load_default(size=z)
 def panel(w,st):
     """The strip with the four controllers (1 2 above 3 4), w x PADH, for a state from read() (None: no header seen)."""
-    q=[_pad(w//2,n+1,st[n] if st else None,st is not None) for n in range(4)]
+    q=[_pad(w//2 if n%2==0 else w-w//2,n+1,st[n] if st else None,st is not None) for n in range(4)]
     return np.concatenate([np.concatenate(q[:2],1),np.concatenate(q[2:],1)],0)
 def _pad(w,num,p,seen):
     k=3; im=Image.new('RGB',(_PW*k,_PH*k),(18,18,18)); d=ImageDraw.Draw(im); b1,b2,dp=p or (0,0,False)
@@ -67,7 +67,8 @@ def _pad(w,num,p,seen):
         s=5; tri={8:((0,-s),(-s,s-1),(s,s-1)),4:((0,s),(-s,1-s),(s,1-s)),2:((-s,0),(s-1,-s),(s-1,s)),1:((s,0),(1-s,-s),(1-s,s))}[m]
         d.polygon([((X+a)*k,(Y+b)*k) for a,b in tri],fill=(0,0,0) if on else INK)
     if p is None: label(c,66,'not connected' if seen else 'no button data',15,False,(255,170,60))
-    out=np.full((ROW,w,3),18,np.uint8); h=w*_PH//_PW; out[(ROW-h)//2:(ROW-h)//2+h]=np.asarray(im.resize((w,h),Image.LANCZOS)); return out
+    out=np.full((ROW,w,3),18,np.uint8); h=min(w*_PH//_PW,ROW); b=w if h<ROW else h*_PW//_PH      # a wide window (--full): as high as the row, in the middle
+    y,x=(ROW-h)//2,(w-b)//2; out[y:y+h,x:x+b]=np.asarray(im.resize((b,h),Image.LANCZOS)); return out
 def banner(w):
     im=Image.new('RGB',(w,46),(190,20,20)); d=ImageDraw.Draw(im)
     d.text((w//2,14),'CONTROLS HANDED OVER TO THE AV ADAPTER',font=_font(19),fill=(255,255,255),anchor='mm')

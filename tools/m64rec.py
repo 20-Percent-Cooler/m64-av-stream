@@ -16,6 +16,7 @@ ap.add_argument('--picture',metavar='MP4',help='only the sound is made anew; the
 ap.add_argument('--mbps',type=float,default=50); ap.add_argument('--small',action='store_true',help='a quick 640 x 480 copy, to find the cuts')
 A=ap.parse_args(); HERE=os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0,HERE)
 from soundfix import fix
+from hdrfind import header,BACK
 import soundlive
 from soundrate import PCLK,bridge,MOST
 LW,NL=773,263; FF='/opt/homebrew/bin/ffmpeg'
@@ -38,16 +39,19 @@ def pieces():
             if len(b)<int(h[3])*4: return
             if h[1]==0: yield np.frombuffer(b,np.uint8).reshape(-1,4)
 
+def sorted_():
+    """the entries and what each one is: 0 picture, 1 sound, 2 header. A header can be spread over many entries, so the last ones wait for the next piece"""
+    def kinds(g): y=g[:,2]; k=np.where(y>=54,1,0); k[header(y)]=2; return k
+    keep=np.zeros((0,4),np.uint8); old=0                                    # old: how many of keep went out already
+    for p in pieces():
+        g=np.concatenate((keep,p)); k=kinds(g); n=max(len(g)-BACK,old)
+        if n>old: yield g[old:n],k[old:n]
+        a=max(n-BACK,0); keep=g[a:]; old=n-a
+    if len(keep)>old: yield keep[old:],kinds(keep)[old:]
 def decode(sound,pics):
     """yields ('field', time, 480i?, which field, picture) and ('sound', the time each sample came, their bytes); without pics the pictures are None"""
-    flat=np.zeros((NL+1)*LW,np.uint32); prevL=38; col0=row=0; prev49=False; pos=0; lens=[]; good=False; hdr=0
-    for g in pieces():
-        y=g[:,2]; kind=np.where(y>110,2,np.where(y>=54,1,0))
-        if hdr: kind[:hdr]=2
-        hdr=0
-        for h in np.nonzero(y>110)[0]:                                      # a header: this entry and the five after it at most, to the level-50 one
-            e=np.nonzero(y[h:h+6]==50)[0]; k=h+(e[0]+1 if len(e) else 6); kind[h:k]=2
-        for h in np.nonzero(y==50)[0]: kind[max(0,h-5):h+1]=2
+    flat=np.zeros((NL+1)*LW,np.uint32); prevL=38; col0=row=0; prev49=False; pos=0; lens=[]; good=False
+    for g,kind in sorted_():
         am=kind==1; pm=kind==0; q=g[pm]; lv=q[:,2].astype(np.int16); m=len(lv)
         if sound and am.any():
             yield 'sound',(pos+np.cumsum(pm)[am])/PCLK,g[am]

@@ -10,6 +10,7 @@ Give any of the three grabs; each is taken with modegrab.py in a different card 
 Expected for a 240p NTSC picture (measured 2026-12-20, M64 firmware 1.27.4, and the same on 2026-12-23 with 1.27.5, see docs/stream-format.md):
   N64 frame 203,299 picture samples = 263 lines x 773; 6 header entries per N64 frame; ~800 sound entries per HDMI frame."""
 import argparse,zlib,numpy as np
+from hdrfind import header
 ap=argparse.ArgumentParser(); ap.add_argument('--tag'); ap.add_argument('--conv'); ap.add_argument('--flags'); A=ap.parse_args()
 FP=1920*1080//2                                   # pixel pairs per HDMI frame
 def frames(path):
@@ -36,15 +37,14 @@ if A.tag:
     print(' picture samples between headers:',hist(sp))
     good=np.abs(sp-203299)<200                     # a lost capture frame shows as a gap of ~2 x 203,299 - 202,690
     if good.sum()>10:
-        # the header sits at the start of the first burst after the frame start (0-127 samples late), so single gaps vary; the mean is exact
+        # the header sits at the end of the run in which the frame starts (0-127 samples late), so single gaps vary; the mean is exact
         runs=np.split(np.arange(len(sp)),np.nonzero(~good)[0]); r=max(runs,key=len); r=r[good[r]]
         print(' N64 frame length: mean of %d gaps in a row = %.2f +- %.1f picture samples (a header can sit up to 127 samples late; expected 203,299 = 263 x 773 in 240p; 202,912.5 per field in 480i)'%(len(r),sp[r].mean(),127/len(r)))
     print(' sound: %.1f entries per HDMI frame -> %.0f samples/s at 60.00 frames/s'%((t==0xC0).sum()/len(g),(t==0xC0).sum()/len(g)*60))
 
 if A.conv:
     g=frames(A.conv).reshape(-1,4); y1=g[:,2].astype(np.int16); e=np.nonzero(y1>=30)[0]; v=y1[e]
-    kind=np.where(v>110,2,np.where(v>=54,1,0)); 
-    for h in np.nonzero(v==50)[0]: kind[max(h-5,0):h+1]=2       # the header: its last entry (level 50) and the five before it, however many controllers are plugged in
+    kind=np.where(v>=54,1,0); kind[header(v)]=2                  # 0 picture, 1 sound, 2 header
     lv=v[kind==0]; sm=lv>=47; sm[1:]&=lv[:-1]<45; st=np.nonzero(sm)[0]; sp=np.diff(st)
     print(' levels of pixel B (flags):',hist(lv))
     print(' samples between starts of horizontal sync:',hist(sp))
