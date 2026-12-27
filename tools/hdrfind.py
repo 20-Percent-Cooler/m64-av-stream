@@ -33,16 +33,23 @@ def _apart(v,h):
             while n<128 and k>=0: n+=2 if 54<=v[k]<=110 else 1; k-=1
             if n==128: go(k,u,run+1,c,g)
     go(h-1,0,0,0,[]); return best[0]
-def header(y):
-    """y: pixel B's level of the entries in use (30 and more), in order -> True where an entry belongs to a header"""
+def header(y,top=None):
+    """y: pixel B's level of the entries in use (30 and more), in order -> True where an entry belongs to a header. top: look for the leftovers of
+    cut headers in the first so many entries only (a live viewer has no time for more)"""
     y=np.asarray(y); m=np.zeros(len(y),bool); m[y>110]=True
     for h in np.nonzero(y==50)[0].tolist():
         m[h]=True
         if h>=5 and y[h-1]==49 and all(fits(int(y[h-1-t]),t) for t in range(1,5)): m[h-5:h]=True; continue
         a=max(h-BACK-64,0); g=_apart(y[a:h].tolist(),h-a)
         if g: m[np.array(g)+a]=True
+        else:                                                                  # cut off by the start of y, or by a lost frame: what stands right before the 50
+            t=0
+            while t<5 and h>t and fits(int(y[h-1-t]),t): t+=1
+            if t==h: m[:h]=True
     # what is left of a header that was cut (a lost frame, the ends of a grab): real sync marks last 29 samples and more
-    q=np.nonzero(~m&(y<54))[0]; w=y[q]; w=np.diff(np.r_[False,w>=47,False].astype(np.int8)); a_,b_=np.nonzero(w==1)[0],np.nonzero(w==-1)[0]
+    for k in range(max(len(y)-5,0),len(y)):                                    # cut off by the end
+        if y[k]>110 and all(x>110 or x in (48,49) for x in y[k+1:].tolist()): m[k:]=True; break
+    q=np.nonzero(~m[:top]&(y[:top]<54))[0]; w=y[q]; w=np.diff(np.r_[False,w>=47,False].astype(np.int8)); a_,b_=np.nonzero(w==1)[0],np.nonzero(w==-1)[0]
     for i in np.nonzero(b_-a_<=5)[0]:
         if a_[i]>0 and b_[i]<len(q): m[q[a_[i]:b_[i]]]=True
     return m

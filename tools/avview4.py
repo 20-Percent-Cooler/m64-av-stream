@@ -57,6 +57,7 @@ HERE=os.path.dirname(os.path.abspath(__file__)); FB=1920*1080*2; LW,NL=(794,313)
 X0,X1=(0,LW) if A.full else (126,782) if A.pal else (106,762)          # visible picture = samples 114..753 (PAL 134..773) after the start of horizontal sync
 W=X1-X0; H=2*NL
 import padview,srcinfo
+from hdrfind import header,fits
 if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
 PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
@@ -421,22 +422,17 @@ while True:
             try: sndq.put_nowait((xs,))
             except queue.Full: pass
         elif len(xs): wavs.append(np.repeat(xs[:,None],2,1))
-        na+=len(xs); y1=xlv; kind=np.zeros(len(xlv),np.uint8); h50=np.zeros(0,int); ya=cb=cr=xlv; e=None
+        na+=len(xs); y1=xlv; kind=np.zeros(len(xlv),np.uint8); ya=cb=cr=xlv; e=None
     else: e=slice(None) if pack and not pack[1] else np.nonzero(Y1>=30)[0]; y1=Y1[e]
-    if not A.exact: kind=np.where(y1>110,2,np.where(y1>=54,1,0)).astype(np.uint8)        # 0 picture, 1 sound, 2 header
-    if not A.exact: h50=np.nonzero(y1==50)[0]                                           # the header's last entry (level 50) belongs to nothing else: the five before it are header too
-    for h in np.nonzero(kind==2)[0]:
-        if h+6>len(kind) and not ((h50>h)&(h50<=h+5)).any(): kind[h+1:h+6]=2      # a header cut off by the end of the frame
-    for h in h50: kind[h if h>=2 and (y1[h-1]!=49 or y1[h-2]==49) else max(0,h-5):h+1]=2      # in one piece: 49 before the 50, and before that no 49
-    if not A.exact:      # in the full rows at the top of an HDMI frame the header's six come apart, and a lone one (47 to 50) looks like a sync mark: a false line start, every 16.7 s in 480i. Real marks last 29 samples and more
-        q=np.nonzero(kind[:14000]==0)[0]; w=y1[q]; w=np.diff(np.r_[False,(w>=47)&(w<=50),False].astype(np.int8)); a_,b_=np.nonzero(w==1)[0],np.nonzero(w==-1)[0]
-        for i in np.nonzero(b_-a_<=5)[0]:
-            if a_[i]>0 and b_[i]<len(q): kind[q[a_[i]:b_[i]]]=2
+    if not A.exact: kind=(y1>=54).astype(np.uint8); kind[header(y1,14000)]=2             # 0 picture, 1 sound, 2 header: whole or in pieces, with or without controllers (hdrfind.py)
     if not A.exact: ya=g[0::4][e]; cb=g[1::4][e]; cr=g[3::4][e]
-    # ---- frame header: say when it changes (only headers in one piece; the last entry's level, 50, belongs to nothing else)
-    for h in h50:
-        if h<5: continue
-        q=padview.read(ya,cb,cr,y1,h)
+    # ---- frame header: say when it changes (only whole ones: all six entries in this piece, next to each other or not)
+    hh=np.nonzero(kind==2)[0]
+    for h in np.nonzero(y1[hh]==50)[0].tolist():
+        h=hh[max(h-5,0):h+1]                                                # where the six are
+        if len(h)<6 or not all(fits(int(y1[h[4-t]]),t) for t in range(5)): continue
+        hy,hb,hr,h1=ya[h],cb[h],cr[h],y1[h]
+        q=padview.read(hy,hb,hr,h1,5)
         if q:
             if q!=pad: print('%.2f s: buttons: %s'%(time.time()-t0,' | '.join('%d %s'%(i+1,padview.names(p)) for i,p in enumerate(q[:4]) if p or i<2)),file=sys.stderr,flush=True)
             pad=q; padt=time.time()
@@ -448,8 +444,8 @@ while True:
                 elif four[1] and padt-four[1]>0.15:                         # let go: look again if nothing was seen to change
                     if four[1]-four[0]>=0.6 and (not four[2] or hand[0]==four[3]): due[0]=padt
                     four[1]=0.0; four[2]=False
-            if A.data: hraw=(np.rint((np.c_[ya[h-5:h+1],cb[h-5:h+1],cr[h-5:h+1]]-CC)@CI.T).astype(int),y1[h-5:h+1].tolist(),np.c_[ya[h-5:h+1],cb[h-5:h+1],cr[h-5:h+1]].tolist())
-        lvl6=y1[h-5:h+1].tolist(); q=np.c_[ya[h-5:h+1],cb[h-5:h+1],cr[h-5:h+1]]; a=np.rint((q-CC)@CI.T).astype(int)       # A red, green, blue, to about +-2
+            if A.data: hraw=(np.rint((np.c_[hy,hb,hr]-CC)@CI.T).astype(int),h1.tolist(),np.c_[hy,hb,hr].tolist())
+        lvl6=h1.tolist(); q=np.c_[hy,hb,hr]; a=np.rint((q-CC)@CI.T).astype(int)       # A red, green, blue, to about +-2
         key=(tuple(lvl6),q.tobytes())
         hcount=hcount+1 if key==hcand else 1; hcand=key
         if hcount==3 and key!=hshown:
