@@ -372,6 +372,7 @@ static int dLast[5];                                   /* the levels of the last
 static long long dGapFix;   /* fields cut short after data lost in the card (the rest keeps the last picture) */
 static int dHold;           /* this field lost data: its remaining rows are not drawn. 2: a line only a few samples off, so perhaps no loss (see picEntry) */
 static int dHdr;            /* an entry of the header was seen since the last line start */
+static int dCut;            /* the header's last entry came among the first samples of a sync mark: the line that starts there may be a few samples off */
 static long long dHoldAt;   /* where a hold of kind 2 began, in picture samples */
 #define SPREAD (96 * 128)   /* as far apart as the header's entries can come (hdrfind.py) */
 static long long dLines, dBadLines, dFields, dBadFields, dSnd, dPieces, dLastStart = -1, dPicN;
@@ -554,7 +555,7 @@ static void picEntry(const unsigned char *p, unsigned long long pos) {
          * lost. Without the header it is a loss that happens to end near a line's length, or a header in pieces of which only
          * entries that look like a sync mark have come: then the field is held until the header's last entry comes, soon after */
         int off = abs((int)(llen < 9999 ? llen : 9999) - LW), gap = off > 6 ? 1 : off && !dHdr ? 2 : 0;
-        dHdr = 0;
+        dHdr = dCut; dCut = 0;
         /* a line of the wrong length in 240p: data went missing in the card (a whole frame, about 202,690
          * samples, or part of one). How many line starts went with it is not known here, so the rows counted
          * on would sit at the wrong height (a frame lost: one line low) until the next field start. Instead
@@ -593,14 +594,15 @@ static void decodeEntries(const unsigned char *p, size_t n) {
             if (dHold == 2) { if (dPicN - dHoldAt < SPREAD) { dHold = 0; dGapFix--; } else dHold = 1; }
             static const int need[5] = {49, 48, 48, 48, 47}; int k = 0, back = 0;
             while (k < 5 && (dLast[k] == need[k] || (k && dLast[k] > 110))) { if (dLast[k] <= 110) back++; k++; }
-            if (k < 5) dNw = 0;                      /* in pieces */
-            else if (dNw >= back) dNw -= back;       /* whole: what waited before it can be the beginning of a real mark */
+            dCut = dNw > 0;                          /* some of what waits can be the header's or a real mark's: the count may be off by it */
+            if (dNw >= back) dNw -= back;            /* whole or a piece: what waited before it can be the beginning of a real mark */
+            else if (k < 5) dNw = 0;                 /* a piece, in a real mark: a few samples too many went through (dHdr) */
             else { dNw = 0; if (dPrevL >= 47 && dCol >= back) { dCol -= back; dPicN -= back; } }      /* whole, in a real mark: it went through as picture */
         } else if (y1 <= 49) {
             if (y1 >= 47 && dPrevL < 47) {
                 if (dNw < 5) { dWaitAt[dNw] = dBase + i; memcpy(dWait[dNw++], q, 4); }
                 else { for (int k = 0; k < 5; k++) picEntry(dWait[k], dWaitAt[k]); dNw = 0; picEntry(q, dBase + i); }
-            } else { dNw = 0; picEntry(q, dBase + i); }
+            } else { dNw = dCut = 0; picEntry(q, dBase + i); }
         }
         for (int k = 4; k; k--) dLast[k] = dLast[k - 1];
         dLast[0] = y1;
