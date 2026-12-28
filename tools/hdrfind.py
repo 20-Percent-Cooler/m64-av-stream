@@ -47,6 +47,9 @@ def header(y,top=None):
     y=np.asarray(y); m=(y>110)|(y==50); H=np.nonzero(y==50)[0]
     c=H[H>=5]; c=c[y[c-1]==49]                                                 # whole ones
     for t in range(1,5): x=y[c-1-t]; c=c[(x==NEED[t])|(x>110)]
+    # port 1 looks empty, but an entry with a controller is left over before it: that one can be the real A0, and what stands here a sync mark's sample
+    L=np.nonzero(y>110)[0]; n=np.searchsorted(L,c-5); p=np.searchsorted(H,c)
+    if len(L): c=c[(y[c-5]>110)|(n==0)|(L[n-1]<np.maximum(c-BACK,np.where(p>0,H[p-1],-1)))]
     for t in range(5): m[c-1-t]=True
     # the others are looked for one by one, unless there are too many: the stream has one header in about 200,000 entries, an ordinary picture (the card
     # not set up, after a restart of the console) has thousands of 50s, and each search takes about a millisecond

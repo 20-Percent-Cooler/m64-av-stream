@@ -57,7 +57,7 @@ HERE=os.path.dirname(os.path.abspath(__file__)); FB=1920*1080*2; LW,NL=(794,313)
 X0,X1=(0,LW) if A.full else (126,782) if A.pal else (106,762)          # visible picture = samples 114..753 (PAL 134..773) after the start of horizontal sync
 W=X1-X0; H=2*NL
 import padview,srcinfo
-from hdrfind import header,fits
+from hdrfind import header,fits,BACK
 if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
 PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
@@ -371,7 +371,7 @@ def filmstep():      # a field is complete, the one before it still whole in the
     fcomb=c
 # lock state carried from one captured frame to the next
 oddf=[]; prevL=38; col0=0; row=0; fld=0; prev49=False; lens=[]; inter=False; swi=0                                  # swi: pieces in a row with lines of the other standard
-lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
+tail=[np.zeros(0,np.uint8)]*4; lastcrc=None; ndup=0; n=0; na=0; nlines=0; badlines=0; nfields=0; badfields=0; t0=time.time(); tl=t0; wavs=[]; lvn=0; lvl=lvr=0.0
 R=L_=np.zeros(1,np.int16); tw=ts=0.0; snapt=None; gapmax=workmax=idle=0.0; behind=caught=waitmax=0
 if live:
     threading.Thread(target=watch,daemon=True).start()
@@ -424,14 +424,16 @@ while True:
         elif len(xs): wavs.append(np.repeat(xs[:,None],2,1))
         na+=len(xs); y1=xlv; kind=np.zeros(len(xlv),np.uint8); ya=cb=cr=xlv; e=None
     else: e=slice(None) if pack and not pack[1] else np.nonzero(Y1>=30)[0]; y1=Y1[e]
-    if not A.exact: kind=(y1>=54).astype(np.uint8); kind[header(y1,14000)]=2             # 0 picture, 1 sound, 2 header: whole or in pieces, with or without controllers (hdrfind.py)
-    if not A.exact: ya=g[0::4][e]; cb=g[1::4][e]; cr=g[3::4][e]
-    # ---- frame header: say when it changes (only whole ones: all six entries in this piece, next to each other or not)
-    hh=np.nonzero(kind==2)[0]
-    for h in np.nonzero(y1[hh]==50)[0].tolist():
+    hh=np.zeros(0,int)
+    if not A.exact:                                                         # 0 picture, 1 sound, 2 header: whole or in pieces, with or without controllers (hdrfind.py)
+        ya=g[0::4][e]; cb=g[1::4][e]; cr=g[3::4][e]; kind=(y1>=54).astype(np.uint8)
+        tn=len(tail[0]); hy4=[np.concatenate(x) for x in zip(tail,(y1,ya,cb,cr))]; tail=[x[-BACK:] for x in hy4]      # with the end of the frame before: a header's first entries can be there
+        hh=header(hy4[0],14000+tn); kind[hh[tn:]]=2; hh=np.nonzero(hh)[0]
+    # ---- frame header: say when it changes (only whole ones: all six entries, next to each other or not)
+    for h in (np.nonzero((hy4[0][hh]==50)&(hh>=tn))[0].tolist() if len(hh) else ()):
         h=hh[max(h-5,0):h+1]                                                # where the six are
-        if len(h)<6 or not all(fits(int(y1[h[4-t]]),t) for t in range(5)): continue
-        hy,hb,hr,h1=ya[h],cb[h],cr[h],y1[h]
+        if len(h)<6 or not all(fits(int(hy4[0][h[4-t]]),t) for t in range(5)): continue
+        h1,hy,hb,hr=(x[h] for x in hy4)
         q=padview.read(hy,hb,hr,h1,5)
         if q:
             if q!=pad: print('%.2f s: buttons: %s'%(time.time()-t0,' | '.join('%d %s'%(i+1,padview.names(p)) for i,p in enumerate(q[:4]) if p or i<2)),file=sys.stderr,flush=True)
