@@ -370,7 +370,10 @@ static int dPrevL = 38, dCol, dRow, dFld, dPrev49, dInter, dLens[8], dNl;
 static unsigned char dWait[5][4]; static unsigned long long dWaitAt[5]; static int dNw;      /* the first entries of what may be a sync mark */
 static int dLast[5];                                   /* the levels of the last five entries, newest first */
 static long long dGapFix;   /* fields cut short after data lost in the card (the rest keeps the last picture) */
-static int dHold;           /* this field lost data: its remaining rows are not drawn */
+static int dHold;           /* this field lost data: its remaining rows are not drawn. 2: a line only a few samples off, so perhaps no loss (see picEntry) */
+static int dHdr;            /* an entry of the header was seen since the last line start */
+static long long dHoldAt;   /* where a hold of kind 2 began, in picture samples */
+#define SPREAD (96 * 128)   /* as far apart as the header's entries can come (hdrfind.py) */
 static long long dLines, dBadLines, dFields, dBadFields, dSnd, dPieces, dLastStart = -1, dPicN;
 static int M[12];                                /* the card's integer conversion (data/convint.txt) */
 static float Ai[9], Cc[3];
@@ -547,12 +550,16 @@ static void picEntry(const unsigned char *p, unsigned long long pos) {
         long long llen = dLastStart >= 0 ? dPicN - dLastStart : LW;
         if (dLastStart >= 0) { dLines++; if (llen != LW) dBadLines++; }
         dLastStart = dPicN;
-        int gap = abs((int)(llen < 9999 ? llen : 9999) - LW) > 6;      /* up to 6 off: a header's entry inside a sync mark, nothing lost */
+        /* up to 6 off and part of the header in this line: its entries were taken for samples (or the other way round), nothing
+         * lost. Without the header it is a loss that happens to end near a line's length, or a header in pieces of which only
+         * entries that look like a sync mark have come: then the field is held until the header's last entry comes, soon after */
+        int off = abs((int)(llen < 9999 ? llen : 9999) - LW), gap = off > 6 ? 1 : off && !dHdr ? 2 : 0;
+        dHdr = 0;
         /* a line of the wrong length in 240p: data went missing in the card (a whole frame, about 202,690
          * samples, or part of one). How many line starts went with it is not known here, so the rows counted
          * on would sit at the wrong height (a frame lost: one line low) until the next field start. Instead
          * the rest of this field is not drawn: those rows keep the last picture's */
-        if (gap && !dInter) { if (!dHold) dGapFix++; dHold = 1; }
+        if (gap && !dInter) { if (!dHold) { dGapFix++; dHoldAt = dPicN; } if (dHold != 1) dHold = gap; }
         if (llen != LW && getenv("UVCRAW_DEBUG")) fprintf(stderr, "bad line: length %lld, row %d, field %lld\n", llen, dRow, dFields);
         if (v49 && !dPrev49) {                   /* first vertical-sync line: a new field */
             int flen = dRow + 1; dFields++;
@@ -581,7 +588,9 @@ static void decodeEntries(const unsigned char *p, size_t n) {
             if (gApipe) { short L, R; sound(q[0], q[1], q[3], y1, &L, &R); audPut(gMono ? R : L, R); }
             dSnd++; continue;
         }
+        if (y1 >= 50 || (dNw && y1 < 47)) dHdr = 1;  /* the header: its marks, its last, or waiting ones that were no sync mark */
         if (y1 == 50) {                              /* A8, the header's last: what waits belongs to it */
+            if (dHold == 2) { if (dPicN - dHoldAt < SPREAD) { dHold = 0; dGapFix--; } else dHold = 1; }
             static const int need[5] = {49, 48, 48, 48, 47}; int k = 0, back = 0;
             while (k < 5 && (dLast[k] == need[k] || (k && dLast[k] > 110))) { if (dLast[k] <= 110) back++; k++; }
             if (k < 5) dNw = 0;                      /* in pieces */
