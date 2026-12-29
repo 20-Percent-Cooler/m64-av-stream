@@ -60,7 +60,7 @@ import padview,srcinfo
 from hdrfind import header,fits,BACK
 if not A.nopad: STRIP+=padview.PADH
 DATH=84 if A.data else 0; STRIP+=DATH; hraw=None; dtxt=None; dref=None; dlast=None; empt=0; nf=0
-PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0
+PADS={}; BANNER=padview.banner(W); pad=None; padt=0.0; missing=()
 LUT=np.load(os.path.join(HERE,'convlut.npy')).reshape(-1,3); LUT=np.c_[LUT,np.zeros(len(LUT),np.uint8)].view(np.uint32).ravel()      # R G B 0 as one number: looked up and stored in one go                    # build once with mklut.py
 LUT7=LUT; LUT8=SEV=None; bits=7; bitu=np.zeros(0,np.int64); bitn=bitv=0      # SEV: 1 where a 7-bit colour gives this value; bitu: the different values seen, in bitn pieces; bitv: votes for a change
 if not A.exact:
@@ -436,6 +436,9 @@ while True:
         h1,hy,hb,hr=(x[h] for x in hy4)
         q=padview.read(hy,hb,hr,h1,5)
         if q:
+            g_=tuple(n for n in range(4) if pad and pad[n] and not q[n])      # a controller that was there is missing: believed when the next header says so too (now and then one is misread)
+            if g_ and g_!=missing: q=pad
+            missing=g_
             if q!=pad: print('%.2f s: buttons: %s'%(time.time()-t0,' | '.join('%d %s'%(i+1,padview.names(p)) for i,p in enumerate(q[:4]) if p or i<2)),file=sys.stderr,flush=True)
             pad=q; padt=time.time()
             if live:
